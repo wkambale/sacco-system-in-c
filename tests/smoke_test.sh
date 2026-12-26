@@ -105,6 +105,15 @@ if ! grep -q "Alice" <<<"$output"; then
     echo "$output" >&2
     exit 1
 fi
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    rec_perms="$(stat -f '%Lp' record.dat)"
+else
+    rec_perms="$(stat -c '%a' record.dat)"
+fi
+if [[ "$rec_perms" != "600" ]]; then
+    echo "Test 4 failed: expected record.dat mode 600, got $rec_perms" >&2
+    exit 1
+fi
 
 # Test 4b: fixed account transaction must abort cleanly without losing records or leaving temp files
 printf '%s\n1\n01/15/2025\n1002\nBob\n02/10/1990\n34\nMbarara\nCM90002\n0782123456\n100000\n3\n1\n8\n' "$PASS1" | "$ABS_BIN" > /dev/null
@@ -217,6 +226,31 @@ output="$(printf '%s\n6\n0\n' "$PASS2" | "$ABS_BIN")"
 if ! grep -q "No Records" <<<"$output"; then
     echo "Test 8 failed: malformed record should be ignored safely" >&2
     echo "$output" >&2
+    exit 1
+fi
+
+# Test 9: owner-only permissions and audit log contents
+for f in password.dat sacco.lock audit.log; do
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        m="$(stat -f '%Lp' "$f")"
+    else
+        m="$(stat -c '%a' "$f")"
+    fi
+    if [[ "$m" != "600" ]]; then
+        echo "Test 9 failed: expected $f mode 600, got $m" >&2
+        exit 1
+    fi
+done
+for action in password_setup login_ok login_fail login_lockout account_create fixed_tx_blocked withdraw_denied account_delete_cancel account_delete password_change_ok; do
+    if ! grep -q "action=$action " audit.log; then
+        echo "Test 9 failed: missing audit action $action" >&2
+        cat audit.log >&2
+        exit 1
+    fi
+done
+if grep -q "$PASS1" audit.log || grep -q "$PASS2" audit.log || grep -q "CM95001" audit.log; then
+    echo "Test 9 failed: sensitive secret found in audit.log" >&2
+    cat audit.log >&2
     exit 1
 fi
 
