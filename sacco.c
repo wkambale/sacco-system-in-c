@@ -7,9 +7,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <float.h>
+#include <inttypes.h>
 #include <limits.h>
-#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +28,7 @@
 #define RECORD_FILE "record.dat"
 #define LOCK_FILE "sacco.lock"
 #define AUDIT_LOG_FILE "audit.log"
+#define MAX_AMOUNT_UGX 1000000000000LL
 #define MIN_PASSWORD_LEN 8
 #define MAX_PASSWORD_LEN 127
 #define MAX_LOGIN_ATTEMPTS 3
@@ -49,23 +49,43 @@ struct
     char name[60];
     int acc_no,age;
     char address[60];
-    char citizenship[15];
-    double phone;
+    char citizenship[32];
+    char phone[24];
     char acc_type[10];
-    float amt;
+    int64_t amt;
     struct date dob;
     struct date deposit;
     struct date withdraw;
 
     }add,upd,check,rem,transaction;
 
-//Calculating the Interest for Clients with Saving, Fixed1, Fixed2, Fixed3.
-float interest(float t,float amount,int rate)
+// Checked 64-bit integer arithmetic helpers for monetary values in Ugx
+static int safe_add_i64(int64_t a, int64_t b, int64_t *out)
 {
-    float SI;
-    SI=(rate*t*amount)/100.0;
-    return (SI);
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b))
+        return -1;
+    *out = a + b;
+    return 0;
+}
 
+static int safe_sub_i64(int64_t a, int64_t b, int64_t *out)
+{
+    if ((b > 0 && a < INT64_MIN + b) || (b < 0 && a > INT64_MAX + b))
+        return -1;
+    *out = a - b;
+    return 0;
+}
+
+// Compute simple interest in integer Ugx rounded to nearest shilling
+static int64_t interest_ugx(int64_t principal, int rate_percent, int months)
+{
+    int64_t factor;
+    if (principal <= 0 || rate_percent <= 0 || months <= 0)
+        return 0;
+    factor = (int64_t)rate_percent * (int64_t)months;
+    if (principal > (INT64_MAX - 600) / factor)
+        return 0;
+    return (principal * factor + 600) / 1200;
 }
 // Forward declarations
 static void clear_screen(void);
@@ -209,35 +229,23 @@ static int read_int(int *out)
     return 0;
 }
 
-// Read and strictly parse a finite double from a line
-static int read_double(double *out)
+// Read and strictly parse a signed 64-bit integer from a line
+static int read_i64(int64_t *out)
 {
     char buf[64];
     char *end = NULL;
-    double val;
+    long long val;
     if (read_line(buf, sizeof(buf)) != 0)
         return -1;
     errno = 0;
-    val = strtod(buf, &end);
-    if (errno != 0 || end == buf || !isfinite(val))
+    val = strtoll(buf, &end, 10);
+    if (errno != 0 || end == buf)
         return -1;
     while (*end != '\0' && isspace((unsigned char)*end))
         end++;
-    if (*end != '\0')
+    if (*end != '\0' || val < INT64_MIN || val > INT64_MAX)
         return -1;
-    *out = val;
-    return 0;
-}
-
-// Read and strictly parse a finite float from a line
-static int read_float(float *out)
-{
-    double val;
-    if (read_double(&val) != 0)
-        return -1;
-    if (val < -(double)FLT_MAX || val > (double)FLT_MAX)
-        return -1;
-    *out = (float)val;
+    *out = (int64_t)val;
     return 0;
 }
 
@@ -556,15 +564,15 @@ static int is_valid_age(int age, int dob_month, int dob_day, int dob_year,
     return computed >= 0 && computed <= 130 && (age == computed || age == computed + 1);
 }
 
-static int is_valid_amount(float amount)
+static int is_valid_amount(int64_t amount)
 {
-    return isfinite(amount) && amount > 0.0f && amount <= 1.0e12f;
+    return amount > 0 && amount <= MAX_AMOUNT_UGX;
 }
 
 static int is_valid_citizenship(const char *s)
 {
     size_t len = strlen(s);
-    if (len < 5 || len > 14)
+    if (len < 5 || len > 31)
         return 0;
     for (size_t i = 0; i < len; i++)
     {
@@ -575,12 +583,19 @@ static int is_valid_citizenship(const char *s)
     return 1;
 }
 
-static int is_valid_phone_num(double phone)
+static int is_valid_phone(const char *s)
 {
-    double ipart = 0.0;
-    if (!isfinite(phone) || phone < 1000000.0 || phone > 999999999999999.0)
-        return 0;
-    return modf(phone, &ipart) == 0.0;
+    size_t i = 0;
+    size_t digits = 0;
+    if (s[0] == '+')
+        i = 1;
+    for (; s[i] != '\0'; i++)
+    {
+        if (!isdigit((unsigned char)s[i]))
+            return 0;
+        digits++;
+    }
+    return digits >= 7 && digits <= 15;
 }
 
 static int confirm_action(const char *prompt)
@@ -668,7 +683,7 @@ void new_acc(void)
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     rewind(ptr);
-    while(fscanf(ptr,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d\n",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+    while(fscanf(ptr,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d\n",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
     {
         if (check.acc_no==add.acc_no)
             {printf("Account No. Already in Use!");
@@ -711,13 +726,13 @@ void new_acc(void)
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     printf("\nEnter Phone Number: ");
-    if (read_double(&add.phone) != 0 || !is_valid_phone_num(add.phone))
+    if (read_token(add.phone, sizeof(add.phone)) != 0 || !is_valid_phone(add.phone))
     {
         printf("\nInvalid phone number.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     printf("\nEnter Amount to Deposit (UGX): ");
-    if (read_float(&add.amt) != 0 || !is_valid_amount(add.amt))
+    if (read_i64(&add.amt) != 0 || !is_valid_amount(add.amt))
     {
         printf("\nInvalid deposit amount. Must be greater than zero.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
@@ -731,7 +746,7 @@ void new_acc(void)
     strncpy(add.acc_type, type_name, sizeof(add.acc_type) - 1);
     add.acc_type[sizeof(add.acc_type) - 1] = '\0';
 
-    if (fprintf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0 ||
+    if (fprintf(ptr,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0 ||
         fflush(ptr) != 0)
     {
         (void)fclose(ptr);
@@ -809,7 +824,7 @@ void edit(void)
         release_lock(lock_fd);
         return;
     }
-    while(fscanf(old,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+    while(fscanf(old,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
     {
         if (add.acc_no==upd.acc_no)
         {   test=1;
@@ -822,12 +837,12 @@ void edit(void)
                     if (read_token(upd.address, sizeof(upd.address)) != 0)
                     {
                         printf("Invalid address. Record was not modified.\n");
-                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                             write_ok = 0;
                     }
                     else
                     {
-                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                             write_ok = 0;
                         audit_log_event("account_edit_address", add.acc_no, "ok");
                         printf("Changes Saved!");
@@ -836,15 +851,15 @@ void edit(void)
             else if(choice==2)
                 {
                     printf("Enter New Phone Number: ");
-                    if (read_double(&upd.phone) != 0 || !is_valid_phone_num(upd.phone))
+                    if (read_token(upd.phone, sizeof(upd.phone)) != 0 || !is_valid_phone(upd.phone))
                     {
                         printf("Invalid phone number. Record was not modified.\n");
-                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                             write_ok = 0;
                     }
                     else
                     {
-                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                             write_ok = 0;
                         audit_log_event("account_edit_phone", add.acc_no, "ok");
                         printf("Changes Saved!");
@@ -853,14 +868,14 @@ void edit(void)
             else
                 {
                     printf("Invalid choice. Record was not modified.\n");
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                         write_ok = 0;
                 }
 
         }
         else
         {
-            if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+            if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                 write_ok = 0;
         }
     }
@@ -952,7 +967,7 @@ void transact(void)
         release_lock(lock_fd);
         return;
     }
-    while (fscanf(old,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+    while (fscanf(old,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
    {
 
             if(add.acc_no==transaction.acc_no)
@@ -967,55 +982,57 @@ void transact(void)
                 if (choice==1)
                 {
                     printf("Enter the Amount you want to Deposit (UGX): ");
-                    if (read_float(&transaction.amt) != 0 || !is_valid_amount(transaction.amt))
+                    int64_t updated_amt = 0;
+                    if (read_i64(&transaction.amt) != 0 || !is_valid_amount(transaction.amt))
                     {
                         printf("\nInvalid deposit amount. Transaction cancelled.\n");
                     }
-                    else if (!isfinite(add.amt + transaction.amt))
+                    else if (safe_add_i64(add.amt, transaction.amt, &updated_amt) != 0 || updated_amt > MAX_AMOUNT_UGX)
                     {
                         printf("\nDeposit amount exceeds allowed balance. Transaction cancelled.\n");
                     }
                     else
                     {
-                        add.amt += transaction.amt;
+                        add.amt = updated_amt;
                         audit_log_event("deposit", add.acc_no, "ok");
                         printf("\n\nDeposit successful.");
                     }
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                         write_ok = 0;
                 }
                 else if (choice==2)
                 {
                     printf("Enter the Amount you want to Withdraw (UGX): ");
-                    if (read_float(&transaction.amt) != 0 || !is_valid_amount(transaction.amt))
+                    int64_t updated_amt = 0;
+                    if (read_i64(&transaction.amt) != 0 || !is_valid_amount(transaction.amt))
                     {
                         printf("\nInvalid withdrawal amount. Transaction cancelled.\n");
                     }
-                    else if (transaction.amt > add.amt)
+                    else if (transaction.amt > add.amt || safe_sub_i64(add.amt, transaction.amt, &updated_amt) != 0)
                     {
                         audit_log_event("withdraw_denied", add.acc_no, "insufficient_balance");
                         printf("\nInsufficient balance. Withdrawal cancelled.\n");
                     }
                     else
                     {
-                        add.amt -= transaction.amt;
+                        add.amt = updated_amt;
                         audit_log_event("withdraw", add.acc_no, "ok");
                         printf("\n\nWithdrawal successful.");
                     }
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                         write_ok = 0;
                 }
                 else
                 {
                     printf("\nInvalid choice. No transaction made.\n");
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                         write_ok = 0;
                 }
 
             }
             else
             {
-               if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+               if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                    write_ok = 0;
             }
    }
@@ -1085,8 +1102,8 @@ void see(void)
     FILE *ptr;
     int test=0,rate;
     int choice;
-    float time;
-    float intrst;
+    int months;
+    int64_t intrst;
     ptr=fopen(RECORD_FILE,"r");
     if (ptr == NULL)
     {
@@ -1100,43 +1117,43 @@ void see(void)
     {   printf("Enter the Account No.: ");
         if (read_int(&check.acc_no) != 0) { fclose(ptr); return; }
 
-        while (fscanf(ptr,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+        while (fscanf(ptr,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
         {
             if(add.acc_no==check.acc_no)
             {   clear_screen();
                 test=1;
 
-                printf("\nAccount No.: %d\nName: %s\nDate of Birth: %d/%d/%d\nAge: %d\nAddress: %s\nCitizenship No: %s\nPhone Number: %.0lf\nType Of Account: %s\nAmount deposited(UGX): %.2f\nDate Of Deposit: %d/%d/%d\n\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,
+                printf("\nAccount No.: %d\nName: %s\nDate of Birth: %d/%d/%d\nAge: %d\nAddress: %s\nCitizenship No: %s\nPhone Number: %s\nType Of Account: %s\nAmount deposited(UGX): %" PRId64 "\nDate Of Deposit: %d/%d/%d\n\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,
                 add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
                 if(str_casecmp(add.acc_type,"Fixed1")==0)
                     {
-                        time=1.0;
+                        months=12;
                         rate=9;
-                        intrst=interest(time,add.amt,rate);
-                        printf("\n\nYou will get (UGX) %.2f as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+1);
+                        intrst=interest_ugx(add.amt,rate,months);
+                        printf("\n\nYou will get (UGX) %" PRId64 " as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+1);
                     }
                 else if(str_casecmp(add.acc_type,"Fixed2")==0)
                     {
-                        time=2.0;
+                        months=24;
                         rate=11;
-                        intrst=interest(time,add.amt,rate);
-                        printf("\n\nYou will get (UGX) %.2f as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+2);
+                        intrst=interest_ugx(add.amt,rate,months);
+                        printf("\n\nYou will get (UGX) %" PRId64 " as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+2);
 
                     }
                 else if(str_casecmp(add.acc_type,"Fixed3")==0)
                     {
-                        time=3.0;
+                        months=36;
                         rate=13;
-                        intrst=interest(time,add.amt,rate);
-                        printf("\n\nYou will get UGX %.2f as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+3);
+                        intrst=interest_ugx(add.amt,rate,months);
+                        printf("\n\nYou will get UGX %" PRId64 " as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+3);
 
                     }
                  else if(str_casecmp(add.acc_type,"Saving")==0)
                     {
-                        time=(1.0/12.0);
+                        months=1;
                         rate=8;
-                        intrst=interest(time,add.amt,rate);
-                        printf("\n\nYou will get UGX %.2f as Interest on %d of every month",intrst,add.deposit.day);
+                        intrst=interest_ugx(add.amt,rate,months);
+                        printf("\n\nYou will get UGX %" PRId64 " as Interest on %d of every month",intrst,add.deposit.day);
 
                      }
                  else if(str_casecmp(add.acc_type,"Current")==0)
@@ -1152,42 +1169,42 @@ void see(void)
     else if (choice==2)
     {   printf("Enter Name: ");
         if (read_token(check.name, sizeof(check.name)) != 0) { fclose(ptr); return; }
-        while (fscanf(ptr,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+        while (fscanf(ptr,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
         {
             if(str_casecmp(add.name,check.name)==0)
             {   clear_screen();
                 test=1;
-                printf("\nAccount No.: %d\nName: %s\nDate of Birth: %d/%d/%d \nAge:%d \nAddress: %s \nCitizenship No: %s \nPhone Number: %.0lf \nType Of Account: %s \nAmount deposited (UGX): %.2f \nDate Of Deposit: %d/%d/%d\n\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,
+                printf("\nAccount No.: %d\nName: %s\nDate of Birth: %d/%d/%d \nAge:%d \nAddress: %s \nCitizenship No: %s \nPhone Number: %s \nType Of Account: %s \nAmount deposited (UGX): %" PRId64 " \nDate Of Deposit: %d/%d/%d\n\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,
                 add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
                 if(str_casecmp(add.acc_type,"Fixed1")==0)
                     {
-                        time=1.0;
+                        months=12;
                         rate=9;
-                        intrst=interest(time,add.amt,rate);
-                        printf("\n\nYou will get (UGX) %.2f as interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+1);
+                        intrst=interest_ugx(add.amt,rate,months);
+                        printf("\n\nYou will get (UGX) %" PRId64 " as interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+1);
                     }
                 else if(str_casecmp(add.acc_type,"Fixed2")==0)
                     {
-                        time=2.0;
+                        months=24;
                         rate=11;
-                        intrst=interest(time,add.amt,rate);
-                        printf("\n\nYou will get (UGX) %.2f as interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+2);
+                        intrst=interest_ugx(add.amt,rate,months);
+                        printf("\n\nYou will get (UGX) %" PRId64 " as interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+2);
 
                     }
                 else if(str_casecmp(add.acc_type,"Fixed3")==0)
                     {
-                        time=3.0;
+                        months=36;
                         rate=13;
-                        intrst=interest(time,add.amt,rate);
-                        printf("\n\nYou will get (UGX) %.2f as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+3);
+                        intrst=interest_ugx(add.amt,rate,months);
+                        printf("\n\nYou will get (UGX) %" PRId64 " as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+3);
 
                     }
                  else if(str_casecmp(add.acc_type,"Saving")==0)
                     {
-                        time=(1.0/12.0);
+                        months=1;
                         rate=8;
-                        intrst=interest(time,add.amt,rate);
-                        printf("\n\nYou will get (UGX) %.2f as Interest on %d of every month",intrst,add.deposit.day);
+                        intrst=interest_ugx(add.amt,rate,months);
+                        printf("\n\nYou will get (UGX) %" PRId64 " as Interest on %d of every month",intrst,add.deposit.day);
 
                      }
                  else if(str_casecmp(add.acc_type,"Current")==0)
@@ -1279,11 +1296,11 @@ void erase(void)
         release_lock(lock_fd);
         return;
     }
-    while (fscanf(old,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+    while (fscanf(old,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
    {
         if(add.acc_no!=rem.acc_no)
         {
-            if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+            if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                 write_ok = 0;
         }
         else
@@ -1298,7 +1315,7 @@ void erase(void)
                 {
                     audit_log_event("account_delete_cancel", add.acc_no, "cancelled");
                     printf("\nDeletion cancelled. Record kept.\n");
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                         write_ok = 0;
                 }
             }
@@ -1364,9 +1381,9 @@ void view_list(void)
     clear_screen();
     printf("\nAccount No. \t\tName \t\tAddress \t\tPhone \n");
 
-    while(fscanf(view,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+    while(fscanf(view,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
        {
-           printf("\n%6d\t\t %10s\t\t%10s\t\t%.0lf",add.acc_no,add.name,add.address,add.phone);
+           printf("\n%6d\t\t %10s\t\t%10s\t\t%s",add.acc_no,add.name,add.address,add.phone);
            test++;
        }
 
