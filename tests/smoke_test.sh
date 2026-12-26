@@ -94,7 +94,7 @@ if ! grep -q "No Records" <<<"$output"; then
 fi
 
 # Test 4: create a new account and view it in the client list
-output="$(printf '%s\n1\n01/15/2025\n1001\nAlice\n05/20/1995\n29\nKampala\nCM95001\n0772123456\n50000\nSaving\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
+output="$(printf '%s\n1\n01/15/2025\n1001\nAlice\n05/20/1995\n29\nKampala\nCM95001\n0772123456\n50000\n1\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
 if ! grep -q "Account Created Successfully" <<<"$output"; then
     echo "Test 4 failed: account creation message missing" >&2
     echo "$output" >&2
@@ -107,7 +107,7 @@ if ! grep -q "Alice" <<<"$output"; then
 fi
 
 # Test 4b: fixed account transaction must abort cleanly without losing records or leaving temp files
-printf '%s\n1\n01/15/2025\n1002\nBob\n02/10/1990\n34\nMbarara\nCM90002\n0782123456\n100000\nFixed1\n1\n8\n' "$PASS1" | "$ABS_BIN" > /dev/null
+printf '%s\n1\n01/15/2025\n1002\nBob\n02/10/1990\n34\nMbarara\nCM90002\n0782123456\n100000\n3\n1\n8\n' "$PASS1" | "$ABS_BIN" > /dev/null
 output="$(printf '%s\n3\n1002\n6\n0\n' "$PASS1" | "$ABS_BIN")"
 if ! grep -q "Fixed Accounts" <<<"$output"; then
     echo "Test 4b failed: fixed account block message missing" >&2
@@ -121,6 +121,57 @@ fi
 if compgen -G "*.tmp.*" > /dev/null || [[ -e new.dat ]]; then
     echo "Test 4b failed: leftover temporary file found" >&2
     ls -la >&2
+    exit 1
+fi
+
+# Test 4c: validation rejects bad dates, bad amounts, overdrafts, invalid edit/transact choices, and respects delete cancel
+output="$(printf '%s\n1\n02/29/2025\n8\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Invalid current date." <<<"$output"; then
+    echo "Test 4c failed: non-leap date should be rejected" >&2
+    exit 1
+fi
+output="$(printf '%s\n1\n02/29/2024\n1003\nCarol\n01/01/2000\n24\nGulu\nCM00003\n0700123456\n-500\n8\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Invalid deposit amount." <<<"$output"; then
+    echo "Test 4c failed: negative initial deposit should be rejected" >&2
+    exit 1
+fi
+output="$(printf '%s\n2\n1001\n99\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Record was not modified." <<<"$output" || ! grep -q "Alice" <<<"$output"; then
+    echo "Test 4c failed: invalid edit choice dropped record" >&2
+    echo "$output" >&2
+    exit 1
+fi
+output="$(printf '%s\n3\n1001\n1\n-1000\n1\n8\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Invalid deposit amount." <<<"$output"; then
+    echo "Test 4c failed: negative deposit should be rejected" >&2
+    exit 1
+fi
+output="$(printf '%s\n3\n1001\n2\n999999\n1\n8\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Insufficient balance." <<<"$output"; then
+    echo "Test 4c failed: overdraft should be rejected" >&2
+    exit 1
+fi
+output="$(printf '%s\n3\n1001\n99\n1\n8\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Invalid choice. No transaction made." <<<"$output"; then
+    echo "Test 4c failed: invalid transaction choice should be rejected" >&2
+    exit 1
+fi
+output="$(printf '%s\n4\n1\n1001\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "50000.00" <<<"$output"; then
+    echo "Test 4c failed: balance changed after rejected transactions" >&2
+    echo "$output" >&2
+    exit 1
+fi
+output="$(printf '%s\n5\n1002\nn\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Deletion cancelled." <<<"$output" || ! grep -q "Bob" <<<"$output"; then
+    echo "Test 4c failed: cancelled delete removed record" >&2
+    echo "$output" >&2
+    exit 1
+fi
+output="$(printf '%s\n5\n1002\ny\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Record Deleted Successfully" <<<"$output" || grep -q "Bob" <<<"$output"; then
+    echo "Test 4c failed: confirmed delete did not remove record" >&2
+    echo "$output" >&2
     exit 1
 fi
 
