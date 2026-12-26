@@ -15,7 +15,7 @@ CRYPTO_TEST_DEBUG := build/test_crypto_debug
 CORE_TEST := build/test_core
 CORE_TEST_DEBUG := build/test_core_debug
 
-.PHONY: all debug test test-debug clean
+.PHONY: all debug test test-debug typography clean
 
 all: $(TARGET)
 
@@ -45,7 +45,10 @@ $(CORE_TEST_DEBUG): tests/test_core.c $(CORE_SRCS) $(HEADERS)
 	@mkdir -p build
 	$(CC) $(DEBUG_CFLAGS) tests/test_core.c $(CORE_SRCS) -o $(CORE_TEST_DEBUG) $(DEBUG_LDFLAGS)
 
-test: $(TARGET) $(CRYPTO_TEST) $(CORE_TEST)
+typography:
+	python3 ./tests/check_typography.py
+
+test: $(TARGET) $(CRYPTO_TEST) $(CORE_TEST) typography
 	./$(CRYPTO_TEST)
 	./$(CORE_TEST)
 	./tests/smoke_test.sh ./$(TARGET)
