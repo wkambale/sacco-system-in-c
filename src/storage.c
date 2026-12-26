@@ -216,28 +216,30 @@ static int write_record_line(FILE *fp, const Account *rec)
     if (type_str == NULL)
         return -1;
     n = snprintf(payload, sizeof(payload),
-                 "%u\t%s\t%u/%u/%u\t%u\t%s\t%s\t%s\t%s\t%" PRId64 "\t%u/%u/%u\t%u/%u/%u",
+                 "%u\t%s\t%u/%u/%u\t%u\t%s\t%s\t%s\t%s\t%" PRId64 "\t%u/%u/%u\t%u/%u/%u\t%s",
                  rec->acc_no, rec->name,
                  (unsigned)rec->dob.month, (unsigned)rec->dob.day, (unsigned)rec->dob.year,
                  (unsigned)rec->age, rec->address, rec->citizenship,
                  rec->phone, type_str, rec->balance,
                  (unsigned)rec->deposit_date.month, (unsigned)rec->deposit_date.day, (unsigned)rec->deposit_date.year,
-                 (unsigned)rec->last_tx_date.month, (unsigned)rec->last_tx_date.day, (unsigned)rec->last_tx_date.year);
+                 (unsigned)rec->last_tx_date.month, (unsigned)rec->last_tx_date.day, (unsigned)rec->last_tx_date.year,
+                 account_status_name((AccountStatus)rec->status));
     if (n < 0 || (size_t)n >= sizeof(payload))
         return -1;
     return fprintf(fp, "%s\t%08x\n", payload, storage_crc32(payload, (size_t)n)) > 0 ? 0 : -1;
 }
 
-static int read_record_line(FILE *fp, Account *rec)
+static int read_record_line(FILE *fp, Account *rec, int version)
 {
     char line[640];
     size_t len;
+    int expected_cols = (version >= 2) ? 12 : 11;
 
     while (fgets(line, (int)sizeof(line), fp) != NULL)
     {
         char *last_tab;
         char *end = NULL;
-        char *fields[11];
+        char *fields[12];
         unsigned long stored_crc;
         int age_val = 0;
         AccountType type_val;
@@ -272,10 +274,10 @@ static int read_record_line(FILE *fp, Account *rec)
         *last_tab = '\0';
 
         char *cursor = line;
-        for (int i = 0; i < 11; i++)
+        for (int i = 0; i < expected_cols; i++)
         {
             fields[i] = cursor;
-            if (i < 10)
+            if (i < expected_cols - 1)
             {
                 char *sep = strchr(cursor, '\t');
                 if (sep == NULL)
@@ -313,7 +315,9 @@ static int read_record_line(FILE *fp, Account *rec)
         if (type_val == ACC_INVALID)
             return -1;
         rec->type = (uint8_t)type_val;
-        rec->status = (uint8_t)ACC_STATUS_ACTIVE;
+        rec->status = (version >= 2) ? (uint8_t)account_status_from_name(fields[11]) : (uint8_t)ACC_STATUS_ACTIVE;
+        if (version >= 2 && strcmp(fields[11], "active") != 0 && strcmp(fields[11], "closed") != 0)
+            return -1;
         if (parse_i64_exact(fields[8], &rec->balance) != 0 || rec->balance < 0)
             return -1;
         if (parse_date_str(fields[9], &rec->deposit_date) != 0)
@@ -359,13 +363,18 @@ int storage_load_accounts(const char *data_dir, AccountList *list, size_t *corru
     }
     while (len > 0 && line[len - 1] == '\r')
         line[--len] = '\0';
-    if (strcmp(line, RECORD_HEADER) != 0)
+    int version = 0;
+    if (strcmp(line, RECORD_HEADER) == 0)
+        version = 2;
+    else if (strcmp(line, RECORD_HEADER_V1) == 0)
+        version = 1;
+    else
     {
         (void)fclose(fp);
         return -1;
     }
 
-    while ((rc = read_record_line(fp, &rec)) != 0)
+    while ((rc = read_record_line(fp, &rec, version)) != 0)
     {
         if (rc < 0)
         {
@@ -411,4 +420,65 @@ int storage_save_accounts(const char *data_dir, const AccountList *list)
         }
     }
     return storage_commit_temp(fp, tmp_path, path);
+}
+
+static int write_csv_cell(FILE *fp, const char *s, int guard_formula)
+{
+    if (fputc('"', fp) == EOF)
+        return -1;
+    if (guard_formula && s[0] != '\0' &&
+        (s[0] == '=' || s[0] == '+' || s[0] == '-' || s[0] == '@' || s[0] == '\t' || s[0] == '\r'))
+    {
+        if (fputc('\'', fp) == EOF)
+            return -1;
+    }
+    for (const char *p = s; *p != '\0'; p++)
+    {
+        if (*p == '"' && fputc('"', fp) == EOF)
+            return -1;
+        if (fputc(*p, fp) == EOF)
+            return -1;
+    }
+    return fputc('"', fp) == EOF ? -1 : 0;
+}
+
+int storage_export_csv(const char *data_dir, const AccountList *list, char *out_path, size_t out_size)
+{
+    char tmp_path[512];
+    FILE *fp;
+    if (storage_join_path(out_path, out_size, data_dir, EXPORT_FILE_NAME) != 0)
+        return -1;
+    fp = storage_open_temp(data_dir, "export.tmp", tmp_path, sizeof(tmp_path));
+    if (fp == NULL)
+        return -1;
+    if (fprintf(fp, "account_no,name,dob,age,address,citizenship,phone,type,status,balance_ugx,deposit_date,last_tx_date\n") < 0)
+    {
+        storage_abort_temp(fp, tmp_path);
+        return -1;
+    }
+    for (size_t i = 0; i < list->count; i++)
+    {
+        const Account *r = &list->items[i];
+        const char *type_str = account_type_name((AccountType)r->type);
+        const char *status_str = account_status_name((AccountStatus)r->status);
+        if (fprintf(fp, "%u,", r->acc_no) < 0 ||
+            write_csv_cell(fp, r->name, 1) != 0 ||
+            fprintf(fp, ",%04u-%02u-%02u,%u,", (unsigned)r->dob.year, (unsigned)r->dob.month, (unsigned)r->dob.day, (unsigned)r->age) < 0 ||
+            write_csv_cell(fp, r->address, 1) != 0 ||
+            fputc(',', fp) == EOF ||
+            write_csv_cell(fp, r->citizenship, 1) != 0 ||
+            fputc(',', fp) == EOF ||
+            write_csv_cell(fp, r->phone, 1) != 0 ||
+            fprintf(fp, ",%s,%s,%" PRId64 ",%04u-%02u-%02u,%04u-%02u-%02u\n",
+                    type_str != NULL ? type_str : "unknown",
+                    status_str,
+                    r->balance,
+                    (unsigned)r->deposit_date.year, (unsigned)r->deposit_date.month, (unsigned)r->deposit_date.day,
+                    (unsigned)r->last_tx_date.year, (unsigned)r->last_tx_date.month, (unsigned)r->last_tx_date.day) < 0)
+        {
+            storage_abort_temp(fp, tmp_path);
+            return -1;
+        }
+    }
+    return storage_commit_temp(fp, tmp_path, out_path);
 }

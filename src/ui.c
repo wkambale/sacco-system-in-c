@@ -9,6 +9,7 @@
 #include "auth.h"
 #include "auth_crypto.h"
 #include "interest.h"
+#include "ledger.h"
 #include "storage.h"
 #include "validation.h"
 
@@ -181,12 +182,28 @@ static int confirm_action(const char *prompt)
     return str_casecmp(buf, "y") == 0 || str_casecmp(buf, "yes") == 0;
 }
 
+static void record_ledger(const char *data_dir, uint32_t acc_no, Date date,
+                          const char *type, int64_t amount, int64_t balance_after,
+                          const char *note)
+{
+    LedgerEntry entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.acc_no = acc_no;
+    entry.date = date;
+    entry.amount = amount;
+    entry.balance_after = balance_after;
+    strncpy(entry.type, type, sizeof(entry.type) - 1);
+    if (note != NULL)
+        strncpy(entry.note, note, sizeof(entry.note) - 1);
+    (void)ledger_append(data_dir, &entry);
+}
+
 static int prompt_post_action(void)
 {
     int choice = -1;
     while (1)
     {
-        printf("\n\nEnter 1 to go to Main Menu and 0 to Exit: ");
+        printf("\n\nEnter 1 to go to main menu and 0 to exit: ");
         if (read_int(&choice) != 0)
         {
             if (feof(stdin))
@@ -208,7 +225,7 @@ static int prompt_not_found_action(void)
     int choice = -1;
     while (1)
     {
-        printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
+        printf("\nEnter 0 to try again, 1 to return to main menu and 2 to exit: ");
         if (read_int(&choice) != 0)
         {
             if (feof(stdin))
@@ -236,8 +253,9 @@ static void print_account_details(const Account *rec)
     int rate = interest_rate_for_type(type);
     int months = interest_months_for_type(type);
 
-    printf("\nAccount No.: %u\nName: %s\nDate of Birth: %u/%u/%u\nAge: %u\nAddress: %s\nCitizenship No: %s\nPhone Number: %s\nType Of Account: %s\nAmount deposited (UGX): %" PRId64 "\nDate Of Deposit: %u/%u/%u\nLast Transaction Date: %u/%u/%u\n",
+    printf("\nAccount no.: %u\nName: %s\nStatus: %s\nDate of birth: %u/%u/%u\nAge: %u\nAddress: %s\nCitizenship no: %s\nPhone number: %s\nType of account: %s\nBalance (Ugx): %" PRId64 "\nDate of deposit: %u/%u/%u\nLast transaction date: %u/%u/%u\n",
            rec->acc_no, rec->name,
+           account_status_name((AccountStatus)rec->status),
            (unsigned)rec->dob.month, (unsigned)rec->dob.day, (unsigned)rec->dob.year,
            (unsigned)rec->age, rec->address, rec->citizenship, rec->phone,
            type_str != NULL ? type_str : "Unknown",
@@ -245,22 +263,22 @@ static void print_account_details(const Account *rec)
            (unsigned)rec->deposit_date.month, (unsigned)rec->deposit_date.day, (unsigned)rec->deposit_date.year,
            (unsigned)rec->last_tx_date.month, (unsigned)rec->last_tx_date.day, (unsigned)rec->last_tx_date.year);
 
-    if (account_is_fixed(type))
+    if (rec->status == ACC_STATUS_ACTIVE && account_is_fixed(type))
     {
         Date maturity = maturity_date_for_account(rec);
         int64_t intrst = interest_ugx(rec->balance, rate, months);
-        printf("\nYou will get UGX %" PRId64 " as Interest on %u/%u/%u\n",
+        printf("\nYou will get Ugx %" PRId64 " as interest on %u/%u/%u\n",
                intrst, (unsigned)maturity.month, (unsigned)maturity.day, (unsigned)maturity.year);
     }
-    else if (type == ACC_SAVING)
+    else if (rec->status == ACC_STATUS_ACTIVE && type == ACC_SAVING)
     {
         int64_t intrst = interest_ugx(rec->balance, rate, months);
-        printf("\nYou will get UGX %" PRId64 " as Interest on %u of every month\n",
+        printf("\nYou will get Ugx %" PRId64 " as interest on day %u of every month\n",
                intrst, (unsigned)rec->deposit_date.day);
     }
     else if (type == ACC_CURRENT)
     {
-        printf("\nYou will get no Interest\n");
+        printf("\nYou will get no interest\n");
     }
     printf("----------------------------------------\n");
 }
@@ -294,8 +312,8 @@ static int handle_new_account(const char *data_dir)
     while (1)
     {
         ui_clear_screen();
-        printf("\t\t\tCreate a New Sacco Account");
-        printf("\n\n\nEnter Current Date (MM/DD/YYYY): ");
+        printf("Create a new Sacco account\n");
+        printf("\nEnter current date (mm/dd/yyyy): ");
         if (read_date(&new_rec.deposit_date) != 0)
         {
             printf("\nInvalid current date.\n");
@@ -303,17 +321,23 @@ static int handle_new_account(const char *data_dir)
             storage_release_lock(lock_fd);
             return 1;
         }
-        printf("\nEnter Account Number: ");
-        if (read_u32(&new_rec.acc_no) != 0 || new_rec.acc_no == 0)
+        printf("\nEnter account number (0 for automatic): ");
+        if (read_u32(&new_rec.acc_no) != 0)
         {
-            printf("\nInvalid account number. Must be a positive integer.\n");
+            printf("\nInvalid account number. Enter 0 or a positive integer.\n");
             account_list_free(&list);
             storage_release_lock(lock_fd);
             return 1;
         }
+        if (new_rec.acc_no == 0)
+        {
+            new_rec.acc_no = account_list_next_id(&list);
+            printf("Assigned account number: %u\n", new_rec.acc_no);
+            break;
+        }
         if (account_list_find(&list, new_rec.acc_no) != NULL)
         {
-            printf("Account No. Already in Use!\n");
+            printf("Account number already in use.\n");
             continue;
         }
         break;
@@ -321,7 +345,7 @@ static int handle_new_account(const char *data_dir)
     new_rec.last_tx_date = new_rec.deposit_date;
     new_rec.status = (uint8_t)ACC_STATUS_ACTIVE;
 
-    printf("\nEnter Name: ");
+    printf("\nEnter name: ");
     if (read_text(new_rec.name, sizeof(new_rec.name)) != 0)
     {
         printf("\nInvalid name.\n");
@@ -329,7 +353,7 @@ static int handle_new_account(const char *data_dir)
         storage_release_lock(lock_fd);
         return 1;
     }
-    printf("\nEnter Date of Birth (MM/DD/YYYY): ");
+    printf("\nEnter date of birth (mm/dd/yyyy): ");
     if (read_date(&new_rec.dob) != 0)
     {
         printf("\nInvalid date of birth.\n");
@@ -337,7 +361,7 @@ static int handle_new_account(const char *data_dir)
         storage_release_lock(lock_fd);
         return 1;
     }
-    printf("\nEnter Age: ");
+    printf("\nEnter age: ");
     if (read_int(&age_val) != 0 || !is_valid_age(age_val, new_rec.dob, new_rec.deposit_date))
     {
         printf("\nInvalid age for the provided date of birth.\n");
@@ -346,7 +370,7 @@ static int handle_new_account(const char *data_dir)
         return 1;
     }
     new_rec.age = (uint8_t)age_val;
-    printf("\nEnter Address: ");
+    printf("\nEnter address: ");
     if (read_text(new_rec.address, sizeof(new_rec.address)) != 0)
     {
         printf("\nInvalid address.\n");
@@ -354,7 +378,7 @@ static int handle_new_account(const char *data_dir)
         storage_release_lock(lock_fd);
         return 1;
     }
-    printf("\nEnter Citizenship Number: ");
+    printf("\nEnter citizenship number: ");
     if (read_token(new_rec.citizenship, sizeof(new_rec.citizenship)) != 0 ||
         !is_valid_citizenship(new_rec.citizenship))
     {
@@ -363,7 +387,7 @@ static int handle_new_account(const char *data_dir)
         storage_release_lock(lock_fd);
         return 1;
     }
-    printf("\nEnter Phone Number: ");
+    printf("\nEnter phone number: ");
     if (read_token(new_rec.phone, sizeof(new_rec.phone)) != 0 || !is_valid_phone(new_rec.phone))
     {
         printf("\nInvalid phone number.\n");
@@ -371,7 +395,7 @@ static int handle_new_account(const char *data_dir)
         storage_release_lock(lock_fd);
         return 1;
     }
-    printf("\nEnter Amount to Deposit (UGX): ");
+    printf("\nEnter amount to deposit (Ugx): ");
     if (read_i64(&new_rec.balance) != 0 || !is_valid_amount(new_rec.balance))
     {
         printf("\nInvalid deposit amount. Must be greater than zero.\n");
@@ -379,7 +403,7 @@ static int handle_new_account(const char *data_dir)
         storage_release_lock(lock_fd);
         return 1;
     }
-    printf("\nType of Account:\n\t1. Saving\n\t2. Current\n\t3. Fixed1 (for 1 Year)\n\t4. Fixed2 (for 2 Years)\n\t5. Fixed3 (for 3 Years)\n\n\tEnter Your Choice (1-5): ");
+    printf("\nType of account:\n  1. Saving\n  2. Current\n  3. Fixed1 (1 year)\n  4. Fixed2 (2 years)\n  5. Fixed3 (3 years)\n\nEnter choice (1-5): ");
     if (read_int(&type_choice) != 0 || account_type_name((AccountType)type_choice) == NULL)
     {
         printf("\nInvalid account type choice.\n");
@@ -397,12 +421,14 @@ static int handle_new_account(const char *data_dir)
         printf("\nError writing account record.\n");
         return 1;
     }
+    record_ledger(data_dir, new_rec.acc_no, new_rec.deposit_date,
+                  "opening", new_rec.balance, new_rec.balance, "initial_deposit");
     storage_release_lock(lock_fd);
     audit_log_event(data_dir, "account_create", (int64_t)new_rec.acc_no,
                     account_type_name((AccountType)new_rec.type));
     auth_secure_zero(&new_rec, sizeof(new_rec));
     account_list_free(&list);
-    printf("\nAccount Created Successfully!");
+    printf("\nAccount created successfully.");
     return prompt_post_action();
 }
 
@@ -436,7 +462,7 @@ static int handle_edit_account(const char *data_dir)
         }
         print_corrupt_warning(corrupt);
 
-        printf("\nEnter the Account No. of the Client whose Info you want to change: ");
+        printf("\nEnter the account number to update: ");
         if (read_u32(&target_acc) != 0)
         {
             account_list_free(&list);
@@ -450,25 +476,23 @@ static int handle_edit_account(const char *data_dir)
             account_list_free(&list);
             storage_release_lock(lock_fd);
             ui_clear_screen();
-            printf("\nRecord not Found!\n");
+            printf("\nRecord not found.\n");
             next = prompt_not_found_action();
             if (next == 0)
                 continue;
             return next == 1 ? 1 : 0;
         }
 
-        printf("\nWhich Information do you want to Change? \n1. Address\n2. Phone Number \n\nEnter Your Choice: ");
+        printf("\nWhich information do you want to change?\n1. Address\n2. Phone number\n3. Member name\n4. Close account\n\nEnter choice: ");
         if (read_int(&choice) != 0)
             choice = -1;
         ui_clear_screen();
         if (choice == 1)
         {
             char new_addr[ACCOUNT_ADDRESS_MAX];
-            printf("Enter New Address: ");
+            printf("Enter new address: ");
             if (read_text(new_addr, sizeof(new_addr)) != 0)
-            {
                 printf("Invalid address. Record was not modified.\n");
-            }
             else
             {
                 strncpy(rec->address, new_addr, sizeof(rec->address) - 1);
@@ -481,17 +505,15 @@ static int handle_edit_account(const char *data_dir)
                     return 1;
                 }
                 audit_log_event(data_dir, "account_edit_address", (int64_t)rec->acc_no, "ok");
-                printf("Changes Saved!");
+                printf("Changes saved.");
             }
         }
         else if (choice == 2)
         {
             char new_phone[ACCOUNT_PHONE_MAX];
-            printf("Enter New Phone Number: ");
+            printf("Enter new phone number: ");
             if (read_token(new_phone, sizeof(new_phone)) != 0 || !is_valid_phone(new_phone))
-            {
                 printf("Invalid phone number. Record was not modified.\n");
-            }
             else
             {
                 strncpy(rec->phone, new_phone, sizeof(rec->phone) - 1);
@@ -504,7 +526,55 @@ static int handle_edit_account(const char *data_dir)
                     return 1;
                 }
                 audit_log_event(data_dir, "account_edit_phone", (int64_t)rec->acc_no, "ok");
-                printf("Changes Saved!");
+                printf("Changes saved.");
+            }
+        }
+        else if (choice == 3)
+        {
+            char new_name[ACCOUNT_NAME_MAX];
+            printf("Enter new member name: ");
+            if (read_text(new_name, sizeof(new_name)) != 0)
+                printf("Invalid name. Record was not modified.\n");
+            else
+            {
+                strncpy(rec->name, new_name, sizeof(rec->name) - 1);
+                rec->name[sizeof(rec->name) - 1] = '\0';
+                if (storage_save_accounts(data_dir, &list) != 0)
+                {
+                    account_list_free(&list);
+                    storage_release_lock(lock_fd);
+                    printf("\nError updating record file. Original data was preserved.\n");
+                    return 1;
+                }
+                audit_log_event(data_dir, "account_edit_name", (int64_t)rec->acc_no, "ok");
+                printf("Changes saved.");
+            }
+        }
+        else if (choice == 4)
+        {
+            if (rec->status == ACC_STATUS_CLOSED)
+                printf("Account is already closed.\n");
+            else if (rec->balance != 0)
+                printf("Account balance must be zero before closing.\n");
+            else if (confirm_action("Confirm closing this account (y/n): "))
+            {
+                Date today = today_utc_date();
+                rec->status = (uint8_t)ACC_STATUS_CLOSED;
+                rec->last_tx_date = today;
+                if (storage_save_accounts(data_dir, &list) != 0)
+                {
+                    account_list_free(&list);
+                    storage_release_lock(lock_fd);
+                    printf("\nError updating record file. Original data was preserved.\n");
+                    return 1;
+                }
+                record_ledger(data_dir, rec->acc_no, today, "close", 0, 0, "account_closed");
+                audit_log_event(data_dir, "account_close", (int64_t)rec->acc_no, "closed");
+                printf("Account closed and archived.\n");
+            }
+            else
+            {
+                printf("Close cancelled.\n");
             }
         }
         else
@@ -528,7 +598,6 @@ static int handle_transaction(const char *data_dir)
         int choice;
         int64_t tx_amt = 0;
         int64_t updated_amt = 0;
-        int modified = 0;
         int lock_fd = storage_acquire_lock(data_dir);
         if (lock_fd < 0)
         {
@@ -550,7 +619,7 @@ static int handle_transaction(const char *data_dir)
         }
         print_corrupt_warning(corrupt);
 
-        printf("Enter the Account No. of the Client: ");
+        printf("Enter the account number: ");
         if (read_u32(&target_acc) != 0)
         {
             account_list_free(&list);
@@ -563,40 +632,43 @@ static int handle_transaction(const char *data_dir)
             int next;
             account_list_free(&list);
             storage_release_lock(lock_fd);
-            printf("\n\nRecord not found!!");
+            printf("\nRecord not found.\n");
             next = prompt_not_found_action();
             if (next == 0)
                 continue;
             return next == 1 ? 1 : 0;
+        }
+        if (rec->status == ACC_STATUS_CLOSED)
+        {
+            account_list_free(&list);
+            storage_release_lock(lock_fd);
+            printf("\nTransactions are not allowed on closed accounts.\n");
+            return 1;
         }
         if (account_is_fixed((AccountType)rec->type))
         {
             account_list_free(&list);
             storage_release_lock(lock_fd);
             audit_log_event(data_dir, "fixed_tx_blocked", (int64_t)target_acc, "blocked");
-            printf("\n\nYou Cannot Deposit or Withdraw Cash on Fixed Accounts!\n");
+            printf("\nYou cannot deposit, withdraw, or transfer on fixed accounts.\n");
             return 1;
         }
 
-        printf("\n\nDo you want to\n1. Deposit\n2. Withdraw \n\nEnter Your Choice: ");
+        printf("\nChoose transaction:\n1. Deposit\n2. Withdraw\n3. Transfer to another account\n4. Post monthly interest (saving accounts)\n\nEnter choice: ");
         if (read_int(&choice) != 0)
             choice = -1;
         if (choice == 1)
         {
-            printf("Enter the Amount you want to Deposit (UGX): ");
+            printf("Enter amount to deposit (Ugx): ");
             if (read_i64(&tx_amt) != 0 || !is_valid_amount(tx_amt))
-            {
                 printf("\nInvalid deposit amount. Transaction cancelled.\n");
-            }
             else if (safe_add_i64(rec->balance, tx_amt, &updated_amt) != 0 || updated_amt > MAX_AMOUNT_UGX)
-            {
                 printf("\nDeposit amount exceeds allowed balance. Transaction cancelled.\n");
-            }
             else
             {
+                Date today = today_utc_date();
                 rec->balance = updated_amt;
-                rec->last_tx_date = today_utc_date();
-                modified = 1;
+                rec->last_tx_date = today;
                 if (storage_save_accounts(data_dir, &list) != 0)
                 {
                     account_list_free(&list);
@@ -604,17 +676,16 @@ static int handle_transaction(const char *data_dir)
                     printf("\nError updating record file. Original data was preserved.\n");
                     return 1;
                 }
+                record_ledger(data_dir, rec->acc_no, today, "deposit", tx_amt, rec->balance, "cash_deposit");
                 audit_log_event(data_dir, "deposit", (int64_t)rec->acc_no, "ok");
-                printf("\n\nDeposit successful.");
+                printf("\nDeposit successful. New balance (Ugx): %" PRId64 "\n", rec->balance);
             }
         }
         else if (choice == 2)
         {
-            printf("Enter the Amount you want to Withdraw (UGX): ");
+            printf("Enter amount to withdraw (Ugx): ");
             if (read_i64(&tx_amt) != 0 || !is_valid_amount(tx_amt))
-            {
                 printf("\nInvalid withdrawal amount. Transaction cancelled.\n");
-            }
             else if (tx_amt > rec->balance || safe_sub_i64(rec->balance, tx_amt, &updated_amt) != 0)
             {
                 audit_log_event(data_dir, "withdraw_denied", (int64_t)rec->acc_no, "insufficient_balance");
@@ -622,9 +693,9 @@ static int handle_transaction(const char *data_dir)
             }
             else
             {
+                Date today = today_utc_date();
                 rec->balance = updated_amt;
-                rec->last_tx_date = today_utc_date();
-                modified = 1;
+                rec->last_tx_date = today;
                 if (storage_save_accounts(data_dir, &list) != 0)
                 {
                     account_list_free(&list);
@@ -632,15 +703,94 @@ static int handle_transaction(const char *data_dir)
                     printf("\nError updating record file. Original data was preserved.\n");
                     return 1;
                 }
+                record_ledger(data_dir, rec->acc_no, today, "withdraw", tx_amt, rec->balance, "cash_withdrawal");
                 audit_log_event(data_dir, "withdraw", (int64_t)rec->acc_no, "ok");
-                printf("\n\nWithdrawal successful.");
+                printf("\nWithdrawal successful. New balance (Ugx): %" PRId64 "\n", rec->balance);
+            }
+        }
+        else if (choice == 3)
+        {
+            uint32_t dest_acc_no = 0;
+            Account *dest;
+            int64_t new_src = 0;
+            int64_t new_dst = 0;
+            printf("Enter destination account number: ");
+            if (read_u32(&dest_acc_no) != 0 || dest_acc_no == target_acc)
+                printf("\nInvalid destination account number.\n");
+            else if ((dest = account_list_find_mut(&list, dest_acc_no)) == NULL)
+                printf("\nDestination account not found.\n");
+            else if (dest->status == ACC_STATUS_CLOSED)
+                printf("\nDestination account is closed.\n");
+            else if (account_is_fixed((AccountType)dest->type))
+                printf("\nCannot transfer into a fixed account.\n");
+            else
+            {
+                printf("Enter amount to transfer (Ugx): ");
+                if (read_i64(&tx_amt) != 0 || !is_valid_amount(tx_amt))
+                    printf("\nInvalid transfer amount. Transfer cancelled.\n");
+                else if (tx_amt > rec->balance || safe_sub_i64(rec->balance, tx_amt, &new_src) != 0)
+                    printf("\nInsufficient balance. Transfer cancelled.\n");
+                else if (safe_add_i64(dest->balance, tx_amt, &new_dst) != 0 || new_dst > MAX_AMOUNT_UGX)
+                    printf("\nTransfer exceeds destination balance limit. Transfer cancelled.\n");
+                else
+                {
+                    Date today = today_utc_date();
+                    char note_out[LEDGER_NOTE_MAX];
+                    char note_in[LEDGER_NOTE_MAX];
+                    rec->balance = new_src;
+                    rec->last_tx_date = today;
+                    dest->balance = new_dst;
+                    dest->last_tx_date = today;
+                    if (storage_save_accounts(data_dir, &list) != 0)
+                    {
+                        account_list_free(&list);
+                        storage_release_lock(lock_fd);
+                        printf("\nError updating record file. Original data was preserved.\n");
+                        return 1;
+                    }
+                    snprintf(note_out, sizeof(note_out), "to_account_%u", dest->acc_no);
+                    snprintf(note_in, sizeof(note_in), "from_account_%u", rec->acc_no);
+                    record_ledger(data_dir, rec->acc_no, today, "transfer_out", tx_amt, rec->balance, note_out);
+                    record_ledger(data_dir, dest->acc_no, today, "transfer_in", tx_amt, dest->balance, note_in);
+                    audit_log_event(data_dir, "transfer", (int64_t)rec->acc_no, note_out);
+                    printf("\nTransfer successful. New source balance (Ugx): %" PRId64 "\n", rec->balance);
+                }
+            }
+        }
+        else if (choice == 4)
+        {
+            if ((AccountType)rec->type != ACC_SAVING)
+                printf("\nMonthly interest posting applies only to saving accounts.\n");
+            else
+            {
+                int rate = interest_rate_for_type(ACC_SAVING);
+                int64_t posted = interest_ugx(rec->balance, rate, 1);
+                if (posted <= 0)
+                    printf("\nNo interest accrued on current balance.\n");
+                else if (safe_add_i64(rec->balance, posted, &updated_amt) != 0 || updated_amt > MAX_AMOUNT_UGX)
+                    printf("\nInterest posting exceeds allowed balance.\n");
+                else
+                {
+                    Date today = today_utc_date();
+                    rec->balance = updated_amt;
+                    rec->last_tx_date = today;
+                    if (storage_save_accounts(data_dir, &list) != 0)
+                    {
+                        account_list_free(&list);
+                        storage_release_lock(lock_fd);
+                        printf("\nError updating record file. Original data was preserved.\n");
+                        return 1;
+                    }
+                    record_ledger(data_dir, rec->acc_no, today, "interest", posted, rec->balance, "monthly_saving_interest");
+                    audit_log_event(data_dir, "interest_post", (int64_t)rec->acc_no, "ok");
+                    printf("\nPosted interest (Ugx): %" PRId64 ". New balance (Ugx): %" PRId64 "\n", posted, rec->balance);
+                }
             }
         }
         else
         {
             printf("\nInvalid choice. No transaction made.\n");
         }
-        (void)modified;
         account_list_free(&list);
         storage_release_lock(lock_fd);
         return prompt_post_action();
@@ -671,12 +821,12 @@ static int handle_view_account(const char *data_dir)
         }
         print_corrupt_warning(corrupt);
 
-        printf("Do you want to check by\n1. Account No.\n2. Name\nEnter Your Choice: ");
+        printf("Check account by:\n1. Account number\n2. Name\nEnter choice: ");
         if (read_int(&choice) != 0)
             choice = -1;
         if (choice == 1)
         {
-            printf("Enter the Account No.: ");
+            printf("Enter account number: ");
             if (read_u32(&target_acc) != 0)
             {
                 account_list_free(&list);
@@ -685,7 +835,7 @@ static int handle_view_account(const char *data_dir)
         }
         else if (choice == 2)
         {
-            printf("Enter Name: ");
+            printf("Enter name: ");
             if (read_text(target_name, sizeof(target_name)) != 0)
             {
                 account_list_free(&list);
@@ -713,7 +863,7 @@ static int handle_view_account(const char *data_dir)
         {
             int next;
             ui_clear_screen();
-            printf("\nRecord not Found!\n");
+            printf("\nRecord not found.\n");
             next = prompt_not_found_action();
             if (next == 0)
                 continue;
@@ -753,7 +903,7 @@ static int handle_delete_account(const char *data_dir)
         }
         print_corrupt_warning(corrupt);
 
-        printf("Enter the Account No. of the Client you want to Delete: ");
+        printf("Enter the account number to delete: ");
         if (read_u32(&target_acc) != 0)
         {
             account_list_free(&list);
@@ -774,7 +924,7 @@ static int handle_delete_account(const char *data_dir)
             int next;
             account_list_free(&list);
             storage_release_lock(lock_fd);
-            printf("\nRecord not Found!\n");
+            printf("\nRecord not found.\n");
             next = prompt_not_found_action();
             if (next == 0)
                 continue;
@@ -792,7 +942,7 @@ static int handle_delete_account(const char *data_dir)
                 return 1;
             }
             audit_log_event(data_dir, "account_delete", (int64_t)target_acc, "confirmed");
-            printf("\nRecord Deleted Successfully!\n");
+            printf("\nRecord deleted successfully.\n");
         }
         else
         {
@@ -819,17 +969,117 @@ static int handle_list_accounts(const char *data_dir)
     print_corrupt_warning(corrupt);
     if (list.count == 0)
     {
-        printf("\nNo Records!\n");
+        printf("\nNo records found.\n");
     }
     else
     {
-        printf("\nAccount No. \t\tName \t\tAddress \t\tPhone \n");
+        printf("\nAccount no.   Name                  Address               Phone            Type    Balance (Ugx)\n");
         for (size_t i = 0; i < list.count; i++)
         {
             const Account *rec = &list.items[i];
-            printf("\n%6u\t\t %10s\t\t%10s\t\t%s", rec->acc_no, rec->name, rec->address, rec->phone);
+            const char *type_str = account_type_name((AccountType)rec->type);
+            printf("%-12u  %-20.20s  %-20.20s  %-15.15s  %-7s %" PRId64 "\n",
+                   rec->acc_no, rec->name, rec->address, rec->phone,
+                   type_str != NULL ? type_str : "unknown", rec->balance);
         }
     }
+    account_list_free(&list);
+    return prompt_post_action();
+}
+
+static int handle_reports(const char *data_dir)
+{
+    AccountList list;
+    size_t corrupt = 0;
+    int choice;
+
+    if (storage_load_accounts(data_dir, &list, &corrupt) != 0)
+    {
+        printf("\nRecord file header is invalid or unsupported.\n");
+        return 1;
+    }
+    print_corrupt_warning(corrupt);
+
+    printf("Reports and export:\n1. Summary dashboard\n2. Account statement\n3. Export comma-separated report\n\nEnter choice: ");
+    if (read_int(&choice) != 0)
+        choice = -1;
+
+    if (choice == 1)
+    {
+        size_t active_count = 0;
+        size_t closed_count = 0;
+        size_t type_counts[6] = {0};
+        int64_t total_balance = 0;
+        int overflow = 0;
+
+        for (size_t i = 0; i < list.count; i++)
+        {
+            const Account *r = &list.items[i];
+            if (r->status == ACC_STATUS_CLOSED)
+                closed_count++;
+            else
+                active_count++;
+            if (r->type <= ACC_FIXED3)
+                type_counts[r->type]++;
+            if (safe_add_i64(total_balance, r->balance, &total_balance) != 0)
+                overflow = 1;
+        }
+        printf("\nSummary dashboard\n");
+        printf("Total accounts: %zu (active: %zu, closed: %zu)\n", list.count, active_count, closed_count);
+        printf("Saving: %zu, Current: %zu, Fixed1: %zu, Fixed2: %zu, Fixed3: %zu\n",
+               type_counts[ACC_SAVING], type_counts[ACC_CURRENT],
+               type_counts[ACC_FIXED1], type_counts[ACC_FIXED2], type_counts[ACC_FIXED3]);
+        if (overflow)
+            printf("Total deposits (Ugx): overflow\n");
+        else
+            printf("Total deposits (Ugx): %" PRId64 "\n", total_balance);
+    }
+    else if (choice == 2)
+    {
+        uint32_t acc_no = 0;
+        LedgerList ledger;
+        printf("Enter account number: ");
+        if (read_u32(&acc_no) != 0)
+        {
+            account_list_free(&list);
+            return 1;
+        }
+        if (ledger_load_for_account(data_dir, acc_no, &ledger) != 0)
+            printf("\nUnable to read transaction ledger.\n");
+        else if (ledger.count == 0)
+            printf("\nNo transactions found for account %u.\n", acc_no);
+        else
+        {
+            printf("\nStatement for account %u:\n", acc_no);
+            printf("Date        Type          Amount (Ugx)   Balance (Ugx)  Note\n");
+            for (size_t i = 0; i < ledger.count; i++)
+            {
+                const LedgerEntry *e = &ledger.items[i];
+                printf("%04u-%02u-%02u  %-12s  %12" PRId64 "  %14" PRId64 "  %s\n",
+                       (unsigned)e->date.year, (unsigned)e->date.month, (unsigned)e->date.day,
+                       e->type, e->amount, e->balance_after, e->note);
+            }
+        }
+        ledger_list_free(&ledger);
+    }
+    else if (choice == 3)
+    {
+        char out_path[512];
+        if (storage_export_csv(data_dir, &list, out_path, sizeof(out_path)) == 0)
+        {
+            audit_log_event(data_dir, "export_csv", -1, "ok");
+            printf("\nExported report to %s\n", out_path);
+        }
+        else
+        {
+            printf("\nFailed to export report.\n");
+        }
+    }
+    else
+    {
+        printf("\nInvalid choice.\n");
+    }
+
     account_list_free(&list);
     return prompt_post_action();
 }
@@ -872,15 +1122,24 @@ int ui_run_app(const char *data_dir)
     {
         int choice = -1;
         ui_clear_screen();
-        printf("\n\n\t KARUGUTU SAVINGS AND CREDIT COOPERATIVE SOCIETY");
-        printf("\n\n\n\t\t Account Management System");
-        printf("\n\n\n\t\t\t Main Menu");
-        printf("\n\n\t\t1. Open New Account\n\t\t2. Update Info of Existing Account\n\t\t3. Make Transactions\n\t\t4. Details of Existing Account\n\t\t5. Delete Existing Account\n\t\t6. View Client List\n\t\t7. Change Password\n\t\t8. Exit\n\n\n\n\n\t\t Enter Your Choice: ");
+        printf("\nKarugutu savings and credit cooperative society\n");
+        printf("Account management system\n\n");
+        printf("Main menu:\n");
+        printf("  1. Open new account\n");
+        printf("  2. Update existing account\n");
+        printf("  3. Make transaction\n");
+        printf("  4. View account details\n");
+        printf("  5. Delete account\n");
+        printf("  6. View client list\n");
+        printf("  7. Reports and export\n");
+        printf("  8. Change password\n");
+        printf("  9. Exit\n\n");
+        printf("Enter your choice: ");
         if (read_int(&choice) != 0)
         {
             if (feof(stdin))
                 break;
-            printf("\nInvalid choice. Please enter a number from 1 to 8.\n");
+            printf("\nInvalid choice. Please enter a number from 1 to 9.\n");
             continue;
         }
 
@@ -893,13 +1152,14 @@ int ui_run_app(const char *data_dir)
             case 4: running = handle_view_account(data_dir); break;
             case 5: running = handle_delete_account(data_dir); break;
             case 6: running = handle_list_accounts(data_dir); break;
-            case 7: running = handle_change_password(data_dir); break;
-            case 8: running = 0; break;
+            case 7: running = handle_reports(data_dir); break;
+            case 8: running = handle_change_password(data_dir); break;
+            case 9: running = 0; break;
             default:
-                printf("\nInvalid choice. Please enter a number from 1 to 8.\n");
+                printf("\nInvalid choice. Please enter a number from 1 to 9.\n");
                 break;
         }
     }
-    printf("\n\n\t\tThank you for using Karugutu Sacco.\n\n");
+    printf("\nThank you for using Karugutu Sacco.\n\n");
     return 0;
 }

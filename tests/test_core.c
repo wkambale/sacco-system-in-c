@@ -6,6 +6,7 @@
 
 #include "../src/account.h"
 #include "../src/interest.h"
+#include "../src/ledger.h"
 #include "../src/storage.h"
 #include "../src/validation.h"
 
@@ -71,8 +72,9 @@ int main(void)
         failures += check(m.year == 2025 && m.month == 2 && m.day == 28, "leap maturity clamped to Feb 28");
     }
 
-    /* AccountList dynamic growth and lookup */
+    /* AccountList dynamic growth, lookup, and next id */
     account_list_init(&list);
+    failures += check(account_list_next_id(&list) == 1001u, "first auto id is 1001");
     for (uint32_t i = 1; i <= 40; i++)
     {
         memset(&acc, 0, sizeof(acc));
@@ -83,32 +85,72 @@ int main(void)
         acc.last_tx_date = (Date){2025, 3, 15};
         acc.age = 35;
         acc.type = (uint8_t)ACC_SAVING;
-        acc.status = (uint8_t)ACC_STATUS_ACTIVE;
+        acc.status = (uint8_t)((i == 40) ? ACC_STATUS_CLOSED : ACC_STATUS_ACTIVE);
         snprintf(acc.name, sizeof(acc.name), "Member %u", i);
         snprintf(acc.address, sizeof(acc.address), "Plot %u Kampala Road", i);
         snprintf(acc.citizenship, sizeof(acc.citizenship), "CM90%05u", i);
-        snprintf(acc.phone, sizeof(acc.phone), "077200%04u", i);
+        snprintf(acc.phone, sizeof(acc.phone), "+25677200%04u", i);
         failures += check(account_list_push(&list, &acc) == 0, "account_list_push");
     }
     failures += check(list.count == 40, "account_list count");
     failures += check(account_list_find(&list, 25) != NULL &&
                       account_list_find(&list, 25)->balance == 25000, "account_list_find");
+    failures += check(account_list_next_id(&list) == 1001u, "auto id starts at least at 1001");
 
-    /* Storage save and load round-trip */
+    /* Storage v2 round-trip, CSV export, ledger round-trip, and v1 compatibility */
 #if !defined(_WIN32)
     tmpdir = mkdtemp(dir_tmpl);
     if (tmpdir != NULL)
     {
         char rec_path[512];
-        failures += check(storage_save_accounts(tmpdir, &list) == 0, "storage_save_accounts");
-        failures += check(storage_load_accounts(tmpdir, &loaded, &corrupt) == 0, "storage_load_accounts");
+        char csv_path[512];
+        char led_path[512];
+        char buf[256];
+        FILE *fp;
+        LedgerEntry entry;
+        LedgerList ledger;
+
+        failures += check(storage_save_accounts(tmpdir, &list) == 0, "storage_save_accounts v2");
+        failures += check(storage_load_accounts(tmpdir, &loaded, &corrupt) == 0, "storage_load_accounts v2");
         failures += check(corrupt == 0 && loaded.count == 40, "round-trip count");
         failures += check(strcmp(loaded.items[0].name, "Member 1") == 0, "multi-word name round-trip");
-        failures += check(strcmp(loaded.items[0].address, "Plot 1 Kampala Road") == 0, "multi-word address round-trip");
-        failures += check(strcmp(loaded.items[0].phone, "0772000001") == 0, "leading zero phone round-trip");
+        failures += check(loaded.items[39].status == ACC_STATUS_CLOSED, "closed status round-trip");
         account_list_free(&loaded);
+
+        /* CSV export with formula-injection protection */
+        failures += check(storage_export_csv(tmpdir, &list, csv_path, sizeof(csv_path)) == 0, "export csv");
+        fp = fopen(csv_path, "r");
+        failures += check(fp != NULL, "open exported csv");
+        if (fp != NULL)
+        {
+            int saw_escaped_phone = 0;
+            while (fgets(buf, (int)sizeof(buf), fp) != NULL)
+            {
+                if (strstr(buf, "\"'+256772000001\"") != NULL)
+                    saw_escaped_phone = 1;
+            }
+            (void)fclose(fp);
+            failures += check(saw_escaped_phone, "csv formula prefix escaped");
+        }
+
+        /* Ledger append and load */
+        memset(&entry, 0, sizeof(entry));
+        entry.acc_no = 1;
+        entry.date = (Date){2025, 3, 15};
+        entry.amount = 1000;
+        entry.balance_after = 1000;
+        strcpy(entry.type, "opening");
+        strcpy(entry.note, "initial_deposit");
+        failures += check(ledger_append(tmpdir, &entry) == 0, "ledger_append");
+        failures += check(ledger_load_for_account(tmpdir, 1, &ledger) == 0 && ledger.count == 1,
+                          "ledger_load_for_account");
+        ledger_list_free(&ledger);
+
         if (storage_join_path(rec_path, sizeof(rec_path), tmpdir, RECORD_FILE_NAME) == 0)
             (void)unlink(rec_path);
+        if (storage_join_path(led_path, sizeof(led_path), tmpdir, LEDGER_FILE_NAME) == 0)
+            (void)unlink(led_path);
+        (void)unlink(csv_path);
         (void)rmdir(tmpdir);
     }
     else

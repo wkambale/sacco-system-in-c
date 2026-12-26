@@ -60,6 +60,8 @@ typedef struct
 const char *account_type_name(AccountType type);
 AccountType account_type_from_name(const char *name);
 int account_is_fixed(AccountType type);
+const char *account_status_name(AccountStatus status);
+AccountStatus account_status_from_name(const char *name);
 
 void account_list_init(AccountList *list);
 void account_list_free(AccountList *list);
@@ -67,5 +69,6 @@ int account_list_push(AccountList *list, const Account *account);
 Account *account_list_find_mut(AccountList *list, uint32_t acc_no);
 const Account *account_list_find(const AccountList *list, uint32_t acc_no);
 int account_list_remove_at(AccountList *list, size_t index);
+uint32_t account_list_next_id(const AccountList *list);
 
 #endif
