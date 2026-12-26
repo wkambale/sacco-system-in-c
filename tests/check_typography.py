@@ -113,8 +113,9 @@ def main() -> int:
                 errors.append(f"{path}:{ln}: non-ascii character found")
             if in_code:
                 continue
-            # Ignore inline backtick code spans when checking ampersands and all-caps
+            # Ignore inline backtick code spans and markdown link targets when checking prose
             prose = re.sub(r"`[^`]*`", "", line)
+            prose = re.sub(r"\]\([^)]*\)", "]", prose)
             check_text_fragment(errors, path, ln, prose, check_amp=True, is_string=False)
 
     if errors:
