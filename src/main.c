@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
-      printf("Karugutu Sacco account management system version %s\n",
+      printf("Karugutu Sacco Account Management System version %s\n",
              APP_VERSION);
       return 0;
     }
