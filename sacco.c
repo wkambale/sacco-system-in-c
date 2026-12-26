@@ -439,6 +439,101 @@ static FILE *open_record_append(void)
     return fp;
 #endif
 }
+
+typedef enum
+{
+    ACC_INVALID = 0,
+    ACC_SAVING = 1,
+    ACC_CURRENT = 2,
+    ACC_FIXED1 = 3,
+    ACC_FIXED2 = 4,
+    ACC_FIXED3 = 5
+} AccountType;
+
+static const char *account_type_name(AccountType type)
+{
+    switch (type)
+    {
+        case ACC_SAVING:  return "Saving";
+        case ACC_CURRENT: return "Current";
+        case ACC_FIXED1:  return "Fixed1";
+        case ACC_FIXED2:  return "Fixed2";
+        case ACC_FIXED3:  return "Fixed3";
+        default:          return NULL;
+    }
+}
+
+static int is_leap_year(int year)
+{
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+static int days_in_month(int month, int year)
+{
+    static const int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12)
+        return 0;
+    if (month == 2 && is_leap_year(year))
+        return 29;
+    return days[month - 1];
+}
+
+static int is_valid_date(int month, int day, int year)
+{
+    int max_day;
+    if (year < 1900 || year > 2100)
+        return 0;
+    max_day = days_in_month(month, year);
+    return max_day > 0 && day >= 1 && day <= max_day;
+}
+
+static int is_valid_age(int age, int dob_month, int dob_day, int dob_year,
+                        int ref_month, int ref_day, int ref_year)
+{
+    int computed;
+    if (age < 0 || age > 130 || dob_year > ref_year)
+        return 0;
+    computed = ref_year - dob_year;
+    if (ref_month < dob_month || (ref_month == dob_month && ref_day < dob_day))
+        computed--;
+    return computed >= 0 && computed <= 130 && (age == computed || age == computed + 1);
+}
+
+static int is_valid_amount(float amount)
+{
+    return isfinite(amount) && amount > 0.0f && amount <= 1.0e12f;
+}
+
+static int is_valid_citizenship(const char *s)
+{
+    size_t len = strlen(s);
+    if (len < 5 || len > 14)
+        return 0;
+    for (size_t i = 0; i < len; i++)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if (!isalnum(c) && c != '-')
+            return 0;
+    }
+    return 1;
+}
+
+static int is_valid_phone_num(double phone)
+{
+    double ipart = 0.0;
+    if (!isfinite(phone) || phone < 1000000.0 || phone > 999999999999999.0)
+        return 0;
+    return modf(phone, &ipart) == 0.0;
+}
+
+static int confirm_action(const char *prompt)
+{
+    char buf[16];
+    printf("%s", prompt);
+    if (read_token(buf, sizeof(buf)) != 0)
+        return 0;
+    return str_casecmp(buf, "y") == 0 || str_casecmp(buf, "yes") == 0;
+}
 //the Menu function with all available options to run this program. Using the Switch Statement
 void menu(void)
 {   int choice;
@@ -494,13 +589,27 @@ void new_acc(void)
         menu();
         return;
     }
+    int ref_m = 0, ref_d = 0, ref_y = 0, type_choice = 0;
+    const char *type_name = NULL;
     account_no:
     clear_screen();
     printf("\t\t\tCreate a New Sacco Account");
     printf("\n\n\nEnter Current Date (MM/DD/YYYY): ");
-    if (read_date(&add.deposit.month, &add.deposit.day, &add.deposit.year) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    if (read_date(&add.deposit.month, &add.deposit.day, &add.deposit.year) != 0 ||
+        !is_valid_date(add.deposit.month, add.deposit.day, add.deposit.year))
+    {
+        printf("\nInvalid current date.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
+    ref_m = add.deposit.month;
+    ref_d = add.deposit.day;
+    ref_y = add.deposit.year;
     printf("\nEnter Account Number: ");
-    if (read_int(&check.acc_no) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    if (read_int(&check.acc_no) != 0 || check.acc_no <= 0)
+    {
+        printf("\nInvalid account number. Must be a positive integer.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
     rewind(ptr);
     while(fscanf(ptr,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d\n",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
     {
@@ -512,21 +621,58 @@ void new_acc(void)
     }
     add.acc_no=check.acc_no;
     printf("\nEnter Name: ");
-    if (read_token(add.name, sizeof(add.name)) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    if (read_token(add.name, sizeof(add.name)) != 0)
+    {
+        printf("\nInvalid name.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
     printf("\nEnter Date of Birth (MM/DD/YYYY): ");
-    if (read_date(&add.dob.month, &add.dob.day, &add.dob.year) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    if (read_date(&add.dob.month, &add.dob.day, &add.dob.year) != 0 ||
+        !is_valid_date(add.dob.month, add.dob.day, add.dob.year))
+    {
+        printf("\nInvalid date of birth.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
     printf("\nEnter Age: ");
-    if (read_int(&add.age) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    if (read_int(&add.age) != 0 ||
+        !is_valid_age(add.age, add.dob.month, add.dob.day, add.dob.year, ref_m, ref_d, ref_y))
+    {
+        printf("\nInvalid age for the provided date of birth.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
     printf("\nEnter Address: ");
-    if (read_token(add.address, sizeof(add.address)) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    if (read_token(add.address, sizeof(add.address)) != 0)
+    {
+        printf("\nInvalid address.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
     printf("\nEnter Citizenship Number: ");
-    if (read_token(add.citizenship, sizeof(add.citizenship)) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    if (read_token(add.citizenship, sizeof(add.citizenship)) != 0 ||
+        !is_valid_citizenship(add.citizenship))
+    {
+        printf("\nInvalid citizenship number.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
     printf("\nEnter Phone Number: ");
-    if (read_double(&add.phone) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    if (read_double(&add.phone) != 0 || !is_valid_phone_num(add.phone))
+    {
+        printf("\nInvalid phone number.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
     printf("\nEnter Amount to Deposit (UGX): ");
-    if (read_float(&add.amt) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
-    printf("\nType of Account:\n\t Saving\n\t Current\n\t Fixed1 (for 1 Year)\n\t Fixed2 (for 2 Years)\n\t Fixed3 (for 3 Years)\n\n\tEnter Your Choice: ");
-    if (read_token(add.acc_type, sizeof(add.acc_type)) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    if (read_float(&add.amt) != 0 || !is_valid_amount(add.amt))
+    {
+        printf("\nInvalid deposit amount. Must be greater than zero.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
+    printf("\nType of Account:\n\t1. Saving\n\t2. Current\n\t3. Fixed1 (for 1 Year)\n\t4. Fixed2 (for 2 Years)\n\t5. Fixed3 (for 3 Years)\n\n\tEnter Your Choice (1-5): ");
+    if (read_int(&type_choice) != 0 || (type_name = account_type_name((AccountType)type_choice)) == NULL)
+    {
+        printf("\nInvalid account type choice.\n");
+        (void)fclose(ptr); release_lock(lock_fd); menu(); return;
+    }
+    strncpy(add.acc_type, type_name, sizeof(add.acc_type) - 1);
+    add.acc_type[sizeof(add.acc_type) - 1] = '\0';
 
     if (fprintf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0 ||
         fflush(ptr) != 0)
@@ -613,21 +759,42 @@ void edit(void)
             if (read_int(&choice) != 0) { choice = -1; }
             clear_screen();
             if(choice==1)
-                {printf("Enter New Address: ");
-                if (read_token(upd.address, sizeof(upd.address)) != 0) { upd.address[0] = '\0'; }
-                if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                    write_ok = 0;
-                clear_screen();
-                printf("Changes Saved!");
+                {
+                    printf("Enter New Address: ");
+                    if (read_token(upd.address, sizeof(upd.address)) != 0)
+                    {
+                        printf("Invalid address. Record was not modified.\n");
+                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                            write_ok = 0;
+                    }
+                    else
+                    {
+                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                            write_ok = 0;
+                        printf("Changes Saved!");
+                    }
                 }
             else if(choice==2)
                 {
                     printf("Enter New Phone Number: ");
-                if (read_double(&upd.phone) != 0) { upd.phone = 0; }
-                if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                    write_ok = 0;
-                clear_screen();
-                printf("Changes Saved!");
+                    if (read_double(&upd.phone) != 0 || !is_valid_phone_num(upd.phone))
+                    {
+                        printf("Invalid phone number. Record was not modified.\n");
+                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                            write_ok = 0;
+                    }
+                    else
+                    {
+                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                            write_ok = 0;
+                        printf("Changes Saved!");
+                    }
+                }
+            else
+                {
+                    printf("Invalid choice. Record was not modified.\n");
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                        write_ok = 0;
                 }
 
         }
@@ -740,20 +907,46 @@ void transact(void)
                 if (choice==1)
                 {
                     printf("Enter the Amount you want to Deposit (UGX): ");
-                    if (read_float(&transaction.amt) != 0) { transaction.amt = 0; }
-                    add.amt+=transaction.amt;
+                    if (read_float(&transaction.amt) != 0 || !is_valid_amount(transaction.amt))
+                    {
+                        printf("\nInvalid deposit amount. Transaction cancelled.\n");
+                    }
+                    else if (!isfinite(add.amt + transaction.amt))
+                    {
+                        printf("\nDeposit amount exceeds allowed balance. Transaction cancelled.\n");
+                    }
+                    else
+                    {
+                        add.amt += transaction.amt;
+                        printf("\n\nDeposit successful.");
+                    }
                     if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                         write_ok = 0;
-                    printf("\n\nDeposited Successful");
+                }
+                else if (choice==2)
+                {
+                    printf("Enter the Amount you want to Withdraw (UGX): ");
+                    if (read_float(&transaction.amt) != 0 || !is_valid_amount(transaction.amt))
+                    {
+                        printf("\nInvalid withdrawal amount. Transaction cancelled.\n");
+                    }
+                    else if (transaction.amt > add.amt)
+                    {
+                        printf("\nInsufficient balance. Withdrawal cancelled.\n");
+                    }
+                    else
+                    {
+                        add.amt -= transaction.amt;
+                        printf("\n\nWithdrawal successful.");
+                    }
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                        write_ok = 0;
                 }
                 else
                 {
-                    printf("Enter the Amount you want to Withdraw (UGX): ");
-                    if (read_float(&transaction.amt) != 0) { transaction.amt = 0; }
-                    add.amt-=transaction.amt;
+                    printf("\nInvalid choice. No transaction made.\n");
                     if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                         write_ok = 0;
-                    printf("\n\nWithdraw Successful!");
                 }
 
             }
@@ -1032,7 +1225,16 @@ void erase(void)
         else
             {
                 test++;
-                printf("\nRecord Deleted Successfully!\n");
+                if (confirm_action("Confirm delete of this account (y/n): "))
+                {
+                    printf("\nRecord Deleted Successfully!\n");
+                }
+                else
+                {
+                    printf("\nDeletion cancelled. Record kept.\n");
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                        write_ok = 0;
+                }
             }
    }
    old_ok = (fclose(old) == 0);
