@@ -92,6 +92,15 @@ static void exit_app(void)
     printf("\n\n\t\tThank you for using Karugutu Sacco.\n\n");
     exit(0);
 }
+
+// Consume remaining characters on the current input line
+static void discard_line(void)
+{
+    int ch;
+    while ((ch = getchar()) != '\n' && ch != EOF)
+    {
+    }
+}
 //the Menu function with all available options to run this program. Using the Switch Statement
 void menu(void)
 {   int choice;
@@ -100,7 +109,7 @@ void menu(void)
     printf("\n\n\n\t\t Account Management System");
     printf("\n\n\n\t\t\t Main Menu");
     printf("\n\n\t\t1. Open New Account\n\t\t2. Update Info of Existing Account\n\t\t3. Make Transactions\n\t\t4. Details of Existing Account\n\t\t5. Delete Existing Account\n\t\t6. View Client List\n\t\t7. Exit\n\n\n\n\n\t\t Enter Your Choice: ");
-    scanf("%d", &choice);
+    if (scanf("%d", &choice) != 1) { discard_line(); choice = -1; }
 
     clear_screen();
     switch(choice)
@@ -134,9 +143,9 @@ void new_acc(void)
     clear_screen();
     printf("\t\t\tCreate a New Sacco Account");
     printf("\n\n\nEnter Current Date (MM/DD/YYYY): ");
-    scanf("%d/%d/%d",&add.deposit.month,&add.deposit.day,&add.deposit.year);
+    if (scanf("%d/%d/%d",&add.deposit.month,&add.deposit.day,&add.deposit.year) != 3) { discard_line(); fclose(ptr); return; }
     printf("\nEnter Account Number: ");
-    scanf("%d",&check.acc_no);
+    if (scanf("%d",&check.acc_no) != 1) { discard_line(); fclose(ptr); return; }
     while(fscanf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)!=EOF)
     {
         if (check.acc_no==add.acc_no)
@@ -147,21 +156,21 @@ void new_acc(void)
     }
     add.acc_no=check.acc_no;
         printf("\nEnter Name: ");
-    scanf("%s",add.name);
+    if (scanf("%s",add.name) != 1) { discard_line(); fclose(ptr); return; }
     printf("\nEnter Date of Birth (MM/DD/YYYY): ");
-    scanf("%d/%d/%d",&add.dob.month,&add.dob.day,&add.dob.year);
+    if (scanf("%d/%d/%d",&add.dob.month,&add.dob.day,&add.dob.year) != 3) { discard_line(); fclose(ptr); return; }
     printf("\nEnter Age: ");
-    scanf("%d",&add.age);
+    if (scanf("%d",&add.age) != 1) { discard_line(); fclose(ptr); return; }
     printf("\nEnter Address: ");
-    scanf("%s",add.address);
+    if (scanf("%s",add.address) != 1) { discard_line(); fclose(ptr); return; }
     printf("\nEnter Citizenship Number: ");
-    scanf("%s",add.citizenship);
+    if (scanf("%s",add.citizenship) != 1) { discard_line(); fclose(ptr); return; }
     printf("\nEnter Phone Number: ");
-    scanf("%lf",&add.phone);
+    if (scanf("%lf",&add.phone) != 1) { discard_line(); fclose(ptr); return; }
     printf("\nEnter Amount to Deposit (UGX): ");
-    scanf("%f",&add.amt);
+    if (scanf("%f",&add.amt) != 1) { discard_line(); fclose(ptr); return; }
     printf("\nType of Account:\n\t Saving\n\t Current\n\t Fixed1 (for 1 Year)\n\t Fixed2 (for 2 Years)\n\t Fixed3 (for 3 Years)\n\n\tEnter Your Choice: ");
-    scanf("%s",add.acc_type);
+    if (scanf("%s",add.acc_type) != 1) { discard_line(); fclose(ptr); return; }
 
         fprintf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
 
@@ -170,7 +179,7 @@ void new_acc(void)
     printf("\nAccount Created Successfully!");
     add_invalid:
     printf("\n\n\n\t\tEnter 1 to go to Main Menu and 0 to Exit: ");
-    scanf("%d",&main_exit);
+    if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }
     clear_screen();
     if (main_exit==1)
         menu();
@@ -192,17 +201,17 @@ void edit(void)
     newrec=fopen("new.dat","w");
 
     printf("\nEnter the Account No. of the Client whose Info you want to change: ");
-    scanf("%d",&upd.acc_no);
+    if (scanf("%d",&upd.acc_no) != 1) { discard_line(); fclose(old); fclose(newrec); return; }
     while(fscanf(old,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)!=EOF)
     {
         if (add.acc_no==upd.acc_no)
         {   test=1;
             printf("\nWhich Information do you want to Change? \n1. Address\n2. Phone Number \n\nEnter Your Choice: ");
-            scanf("%d",&choice);
+            if (scanf("%d",&choice) != 1) { discard_line(); choice = -1; }
             clear_screen();
             if(choice==1)
                 {printf("Enter New Address: ");
-                scanf("%s",upd.address);
+                if (scanf("%s",upd.address) != 1) { discard_line(); upd.address[0] = '\0'; }
                 fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
                 clear_screen();
                 printf("Changes Saved!");
@@ -210,7 +219,7 @@ void edit(void)
             else if(choice==2)
                 {
                     printf("Enter New Phone Number: ");
-                scanf("%lf",&upd.phone);
+                if (scanf("%lf",&upd.phone) != 1) { discard_line(); upd.phone = 0; }
                 fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
                 clear_screen();
                 printf("Changes Saved!");
@@ -230,7 +239,7 @@ if(test!=1)
             printf("\nRecord not Found!\a\a\a");
             edit_invalid:
               printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
-              scanf("%d",&main_exit);
+              if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }
               clear_screen();
                  if (main_exit==1)
 
@@ -245,7 +254,7 @@ if(test!=1)
         }
     else
         {printf("\n\n\nEnter 1 to go to Main Menu and 0 to Exit: ");
-        scanf("%d",&main_exit);
+        if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }
         clear_screen();
         if (main_exit==1)
             menu();
@@ -263,7 +272,7 @@ void transact(void)
     newrec=fopen("new.dat","w");
 
         printf("Enter the Account No. of the Client: ");
-    scanf("%d",&transaction.acc_no);
+    if (scanf("%d",&transaction.acc_no) != 1) { discard_line(); fclose(old); fclose(newrec); return; }
     while (fscanf(old,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)!=EOF)
    {
 
@@ -277,11 +286,11 @@ void transact(void)
 
                 }
                 printf("\n\nDo you want to\n1. Deposit\n2. Withdraw \n\nEnter Your Choice: ");
-                scanf("%d",&choice);
+                if (scanf("%d",&choice) != 1) { discard_line(); choice = -1; }
                 if (choice==1)
                 {
                     printf("Enter the Amount you want to Deposit (UGX): ");
-                    scanf("%f",&transaction.amt);
+                    if (scanf("%f",&transaction.amt) != 1) { discard_line(); transaction.amt = 0; }
                     add.amt+=transaction.amt;
                     fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
                     printf("\n\nDeposited Successful");
@@ -289,7 +298,7 @@ void transact(void)
                 else
                 {
                     printf("Enter the Amount you want to Withdraw (UGX): ");
-                    scanf("%f",&transaction.amt);
+                    if (scanf("%f",&transaction.amt) != 1) { discard_line(); transaction.amt = 0; }
                     add.amt-=transaction.amt;
                     fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
                     printf("\n\nWithdraw Successful!");
@@ -310,7 +319,7 @@ void transact(void)
        printf("\n\nRecord not found!!");
        transact_invalid:
       printf("\n\n\nEnter 0 to try again, 1 to return to Main Menu and 2 to Exit: ");
-      scanf("%d",&main_exit);
+      if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }
       clear_screen();
       if (main_exit==0)
         transact();
@@ -328,7 +337,7 @@ void transact(void)
    else
    {
        printf("\nEnter 1 to go to the Main Menu and 0 to Exit: ");
-        scanf("%d",&main_exit);
+        if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }
         clear_screen();
         if (main_exit==1)
             menu();
@@ -347,10 +356,10 @@ void see(void)
     float intrst;
     ptr=fopen("record.dat","r");
     printf("Do you want to check by\n1. Account No.\n2. Name\nEnter Your Choice: ");
-    scanf("%d", &choice);
+    if (scanf("%d", &choice) != 1) { discard_line(); choice = -1; }
     if (choice==1)
     {   printf("Enter the Account No.: ");
-        scanf("%d", &check.acc_no);
+        if (scanf("%d", &check.acc_no) != 1) { discard_line(); fclose(ptr); return; }
 
         while (fscanf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)!=EOF)
         {
@@ -403,7 +412,7 @@ void see(void)
     }
     else if (choice==2)
     {   printf("Enter Name: ");
-        scanf("%s",check.name);
+        if (scanf("%s",check.name) != 1) { discard_line(); fclose(ptr); return; }
         while (fscanf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)!=EOF)
         {
             if(str_casecmp(add.name,check.name)==0)
@@ -460,7 +469,7 @@ void see(void)
             printf("\nRecord not Found!!\a\a\a");
             see_invalid:
               printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
-              scanf("%d",&main_exit);
+              if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }
               clear_screen();
                  if (main_exit==1)
                     menu();
@@ -477,7 +486,7 @@ void see(void)
         }
     else
         {printf("\nEnter 1 to go to Main Menu and 0 to Exit: ");
-        scanf("%d",&main_exit);}
+        if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }}
         if (main_exit==1)
         {
             clear_screen();
@@ -500,7 +509,7 @@ void erase(void)
     old=fopen("record.dat","r");
     newrec=fopen("new.dat","w");
     printf("Enter the Account No. of the Client you want to Delete: ");
-    scanf("%d",&rem.acc_no);
+    if (scanf("%d",&rem.acc_no) != 1) { discard_line(); fclose(old); fclose(newrec); return; }
     while (fscanf(old,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)!=EOF)
    {
         if(add.acc_no!=rem.acc_no)
@@ -521,7 +530,7 @@ void erase(void)
             printf("\nRecord not Found!\a\a\a");
             erase_invalid:
               printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
-              scanf("%d",&main_exit);
+              if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }
 
                  if (main_exit==1)
                     menu();
@@ -536,7 +545,7 @@ void erase(void)
     else
         {
             printf("\nEnter 1 to go to the Main Menu and 0 to Exit: ");
-            scanf("%d",&main_exit);
+            if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }
             clear_screen();
         if (main_exit==1)
             menu();
@@ -567,7 +576,7 @@ void view_list(void)
 
     view_list_invalid:
      printf("\n\nEnter 1 to go to the Main Menu and 0 to Exit: ");
-        scanf("%d",&main_exit);
+        if (scanf("%d",&main_exit) != 1) { discard_line(); main_exit = -1; }
         clear_screen();
         if (main_exit==1)
             menu();
@@ -587,7 +596,7 @@ int main(void)
     int i=0;
     printf("\n\n\t\t Welcome to Karugutu SACCO\n\n");
     printf("\n\n\t\t Enter Password to Login: ");
-    scanf("%s", pass);
+    if (scanf("%s", pass) != 1) { discard_line(); pass[0] = '\0'; }
 
     if (strcmp(pass,password)==0)
         {printf("\n\n\n\t\tPlease Wait");
@@ -602,7 +611,7 @@ int main(void)
         {   printf("\n\n\t\tYou Entered a Wrong Password!\a\a\a\n");
             login_try:
             printf("\n\n\t\tEnter 1 to Try Again and 0 to Exit: ");
-            scanf("%d", &main_exit);
+            if (scanf("%d", &main_exit) != 1) { discard_line(); main_exit = -1; }
             if (main_exit==1)
                     {
 
