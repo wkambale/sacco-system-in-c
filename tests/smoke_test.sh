@@ -166,7 +166,7 @@ if ! grep -q "Invalid choice. No transaction made." <<<"$output"; then
     exit 1
 fi
 output="$(printf '%s\n4\n1\n1001\n0\n' "$PASS1" | "$ABS_BIN")"
-if ! grep -q "50000.00" <<<"$output"; then
+if ! grep -q "50000" <<<"$output"; then
     echo "Test 4c failed: balance changed after rejected transactions" >&2
     echo "$output" >&2
     exit 1
@@ -181,6 +181,36 @@ output="$(printf '%s\n5\n1002\ny\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
 if ! grep -q "Record Deleted Successfully" <<<"$output" || grep -q "Bob" <<<"$output"; then
     echo "Test 4c failed: confirmed delete did not remove record" >&2
     echo "$output" >&2
+    exit 1
+fi
+
+# Test 4d: integer Ugx precision, leading-zero and + country-code phones, wider citizenship id
+output="$(printf '%s\n6\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "0772123456" <<<"$output"; then
+    echo "Test 4d failed: leading zero lost from phone number" >&2
+    echo "$output" >&2
+    exit 1
+fi
+output="$(printf '%s\n2\n1001\n2\n+256772123456\n1\n4\n1\n1001\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "+256772123456" <<<"$output"; then
+    echo "Test 4d failed: country-code phone number not preserved" >&2
+    echo "$output" >&2
+    exit 1
+fi
+output="$(printf '%s\n1\n01/15/2025\n1004\nDavid\n01/01/1990\n35\nJinja\nCM950012345678-UG\n0751123456\n999999999999\n1\n1\n3\n1004\n1\n1\n1\n4\n1\n1004\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "1000000000000" <<<"$output" || ! grep -q "CM950012345678-UG" <<<"$output"; then
+    echo "Test 4d failed: exact large integer balance or wide citizenship id lost" >&2
+    echo "$output" >&2
+    exit 1
+fi
+output="$(printf '%s\n3\n1004\n1\n1\n1\n8\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "exceeds allowed balance" <<<"$output"; then
+    echo "Test 4d failed: overflow above max balance not rejected" >&2
+    exit 1
+fi
+output="$(printf '%s\n3\n1001\n1\n100.5\n1\n8\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Invalid deposit amount." <<<"$output"; then
+    echo "Test 4d failed: fractional amount should be rejected" >&2
     exit 1
 fi
 
