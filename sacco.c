@@ -29,6 +29,7 @@
 #define LOCK_FILE "sacco.lock"
 #define AUDIT_LOG_FILE "audit.log"
 #define MAX_AMOUNT_UGX 1000000000000LL
+#define RECORD_HEADER "sacco_db_v1"
 #define MIN_PASSWORD_LEN 8
 #define MAX_PASSWORD_LEN 127
 #define MAX_LOGIN_ATTEMPTS 3
@@ -43,21 +44,22 @@ struct date
 
 };
 
-struct
+typedef struct AccountRecord
 {
-
     char name[60];
-    int acc_no,age;
     char address[60];
     char citizenship[32];
     char phone[24];
     char acc_type[10];
     int64_t amt;
+    int acc_no;
+    int age;
     struct date dob;
     struct date deposit;
-    struct date withdraw;
+    struct date last_tx;
+} AccountRecord;
 
-    }add,upd,check,rem,transaction;
+static AccountRecord add, upd, check, rem, transaction;
 
 // Checked 64-bit integer arithmetic helpers for monetary values in Ugx
 static int safe_add_i64(int64_t a, int64_t b, int64_t *out)
@@ -280,6 +282,261 @@ static int read_date(int *month, int *day, int *year)
     *month = (int)parts[0];
     *day = (int)parts[1];
     *year = (int)parts[2];
+    return 0;
+}
+
+// Read bounded text allowing internal spaces while rejecting control characters
+static int read_text(char *buf, size_t size)
+{
+    char *start;
+    char *end;
+    int rc = read_line(buf, size);
+    if (rc != 0)
+        return rc;
+    start = buf;
+    while (*start != '\0' && isspace((unsigned char)*start))
+        start++;
+    if (*start == '\0')
+    {
+        buf[0] = '\0';
+        return -3;
+    }
+    end = start + strlen(start);
+    while (end > start && isspace((unsigned char)*(end - 1)))
+        end--;
+    *end = '\0';
+    if (start != buf)
+        memmove(buf, start, (size_t)(end - start) + 1);
+    for (unsigned char *p = (unsigned char *)buf; *p != '\0'; p++)
+    {
+        if (*p < 0x20u || *p == 0x7fu)
+            return -3;
+    }
+    return 0;
+}
+
+static struct date today_utc_date(void)
+{
+    time_t now = time(NULL);
+    struct tm utc_tm;
+    struct date d = {1, 1, 2025};
+#if defined(_WIN32)
+    if (gmtime_s(&utc_tm, &now) == 0)
+#else
+    if (gmtime_r(&now, &utc_tm) != NULL)
+#endif
+    {
+        d.month = utc_tm.tm_mon + 1;
+        d.day = utc_tm.tm_mday;
+        d.year = utc_tm.tm_year + 1900;
+    }
+    return d;
+}
+
+static uint32_t crc32_compute(const char *data, size_t len)
+{
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < len; i++)
+    {
+        crc ^= (uint8_t)data[i];
+        for (int b = 0; b < 8; b++)
+        {
+            if (crc & 1u)
+                crc = (crc >> 1) ^ 0xedb88320u;
+            else
+                crc >>= 1;
+        }
+    }
+    return ~crc;
+}
+
+static int parse_date_str(const char *s, struct date *out)
+{
+    char *end = NULL;
+    long parts[3];
+    const char *p = s;
+    for (int i = 0; i < 3; i++)
+    {
+        errno = 0;
+        parts[i] = strtol(p, &end, 10);
+        if (errno != 0 || end == p || parts[i] < INT_MIN || parts[i] > INT_MAX)
+            return -1;
+        p = end;
+        if (i < 2)
+        {
+            if (*p != '/')
+                return -1;
+            p++;
+        }
+    }
+    if (*p != '\0')
+        return -1;
+    out->month = (int)parts[0];
+    out->day = (int)parts[1];
+    out->year = (int)parts[2];
+    return 0;
+}
+
+static int parse_int_exact(const char *s, int *out)
+{
+    char *end = NULL;
+    long v;
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < INT_MIN || v > INT_MAX)
+        return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static int parse_i64_exact(const char *s, int64_t *out)
+{
+    char *end = NULL;
+    long long v;
+    errno = 0;
+    v = strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < INT64_MIN || v > INT64_MAX)
+        return -1;
+    *out = (int64_t)v;
+    return 0;
+}
+
+static int write_record_header(FILE *fp)
+{
+    return fprintf(fp, "%s\n", RECORD_HEADER) > 0 ? 0 : -1;
+}
+
+// Returns 0 if valid header consumed, 1 if file is empty, -1 if header invalid
+static int read_record_header(FILE *fp)
+{
+    char line[128];
+    size_t len;
+    if (fgets(line, (int)sizeof(line), fp) == NULL)
+        return 1;
+    len = strlen(line);
+    if (len > 0 && line[len - 1] == '\n')
+        line[--len] = '\0';
+    else if (!feof(fp))
+    {
+        int ch;
+        while ((ch = fgetc(fp)) != '\n' && ch != EOF)
+        {
+        }
+        return -1;
+    }
+    while (len > 0 && line[len - 1] == '\r')
+        line[--len] = '\0';
+    return strcmp(line, RECORD_HEADER) == 0 ? 0 : -1;
+}
+
+static int write_record_line(FILE *fp, const AccountRecord *rec)
+{
+    char payload[512];
+    int n = snprintf(payload, sizeof(payload),
+                     "%d\t%s\t%d/%d/%d\t%d\t%s\t%s\t%s\t%s\t%" PRId64 "\t%d/%d/%d\t%d/%d/%d",
+                     rec->acc_no, rec->name,
+                     rec->dob.month, rec->dob.day, rec->dob.year,
+                     rec->age, rec->address, rec->citizenship,
+                     rec->phone, rec->acc_type, rec->amt,
+                     rec->deposit.month, rec->deposit.day, rec->deposit.year,
+                     rec->last_tx.month, rec->last_tx.day, rec->last_tx.year);
+    if (n < 0 || (size_t)n >= sizeof(payload))
+        return -1;
+    uint32_t crc = crc32_compute(payload, (size_t)n);
+    return fprintf(fp, "%s\t%08x\n", payload, crc) > 0 ? 0 : -1;
+}
+
+// Returns 1 on parsed record, 0 on end of file, -1 on corrupt line
+static int read_record_line(FILE *fp, AccountRecord *rec)
+{
+    char line[640];
+    char *last_tab;
+    char *end = NULL;
+    char *fields[11];
+    unsigned long stored_crc;
+    uint32_t calc_crc;
+    size_t len;
+
+    while (fgets(line, (int)sizeof(line), fp) != NULL)
+    {
+        len = strlen(line);
+        if (len > 0 && line[len - 1] == '\n')
+        {
+            line[--len] = '\0';
+        }
+        else if (!feof(fp))
+        {
+            int ch;
+            while ((ch = fgetc(fp)) != '\n' && ch != EOF)
+            {
+            }
+            return -1;
+        }
+        while (len > 0 && line[len - 1] == '\r')
+            line[--len] = '\0';
+        if (len == 0)
+            continue;
+
+        last_tab = strrchr(line, '\t');
+        if (last_tab == NULL || strlen(last_tab + 1) != 8)
+            return -1;
+        errno = 0;
+        stored_crc = strtoul(last_tab + 1, &end, 16);
+        if (errno != 0 || end == last_tab + 1 || *end != '\0')
+            return -1;
+        calc_crc = crc32_compute(line, (size_t)(last_tab - line));
+        if ((uint32_t)stored_crc != calc_crc)
+            return -1;
+        *last_tab = '\0';
+
+        char *cursor = line;
+        for (int i = 0; i < 11; i++)
+        {
+            fields[i] = cursor;
+            if (i < 10)
+            {
+                char *sep = strchr(cursor, '\t');
+                if (sep == NULL)
+                    return -1;
+                *sep = '\0';
+                cursor = sep + 1;
+            }
+            else if (strchr(cursor, '\t') != NULL)
+            {
+                return -1;
+            }
+        }
+
+        memset(rec, 0, sizeof(*rec));
+        if (parse_int_exact(fields[0], &rec->acc_no) != 0 || rec->acc_no <= 0)
+            return -1;
+        if (fields[1][0] == '\0' || strlen(fields[1]) >= sizeof(rec->name))
+            return -1;
+        strncpy(rec->name, fields[1], sizeof(rec->name) - 1);
+        if (parse_date_str(fields[2], &rec->dob) != 0)
+            return -1;
+        if (parse_int_exact(fields[3], &rec->age) != 0 || rec->age < 0 || rec->age > 130)
+            return -1;
+        if (fields[4][0] == '\0' || strlen(fields[4]) >= sizeof(rec->address))
+            return -1;
+        strncpy(rec->address, fields[4], sizeof(rec->address) - 1);
+        if (fields[5][0] == '\0' || strlen(fields[5]) >= sizeof(rec->citizenship))
+            return -1;
+        strncpy(rec->citizenship, fields[5], sizeof(rec->citizenship) - 1);
+        if (fields[6][0] == '\0' || strlen(fields[6]) >= sizeof(rec->phone))
+            return -1;
+        strncpy(rec->phone, fields[6], sizeof(rec->phone) - 1);
+        if (fields[7][0] == '\0' || strlen(fields[7]) >= sizeof(rec->acc_type))
+            return -1;
+        strncpy(rec->acc_type, fields[7], sizeof(rec->acc_type) - 1);
+        if (parse_i64_exact(fields[8], &rec->amt) != 0 || rec->amt < 0)
+            return -1;
+        if (parse_date_str(fields[9], &rec->deposit) != 0)
+            return -1;
+        if (parse_date_str(fields[10], &rec->last_tx) != 0)
+            return -1;
+        return 1;
+    }
     return 0;
 }
 
@@ -645,6 +902,15 @@ void new_acc(void)
 {
     FILE *ptr;
     int lock_fd;
+    int hdr_rc;
+    int rc;
+    int type_choice = 0;
+    const char *type_name = NULL;
+    AccountRecord new_rec;
+    AccountRecord existing;
+
+    memset(&new_rec, 0, sizeof(new_rec));
+    memset(&existing, 0, sizeof(existing));
 
     lock_fd = acquire_lock();
     if (lock_fd < 0)
@@ -661,78 +927,108 @@ void new_acc(void)
         menu();
         return;
     }
-    int ref_m = 0, ref_d = 0, ref_y = 0, type_choice = 0;
-    const char *type_name = NULL;
+    rewind(ptr);
+    hdr_rc = read_record_header(ptr);
+    if (hdr_rc == -1)
+    {
+        (void)fclose(ptr);
+        release_lock(lock_fd);
+        printf("\nRecord file header is invalid or unsupported.\n");
+        menu();
+        return;
+    }
+    if (hdr_rc == 1)
+    {
+        if (write_record_header(ptr) != 0 || fflush(ptr) != 0)
+        {
+            (void)fclose(ptr);
+            release_lock(lock_fd);
+            printf("\nError initializing record file.\n");
+            menu();
+            return;
+        }
+    }
+
     account_no:
     clear_screen();
     printf("\t\t\tCreate a New Sacco Account");
     printf("\n\n\nEnter Current Date (MM/DD/YYYY): ");
-    if (read_date(&add.deposit.month, &add.deposit.day, &add.deposit.year) != 0 ||
-        !is_valid_date(add.deposit.month, add.deposit.day, add.deposit.year))
+    if (read_date(&new_rec.deposit.month, &new_rec.deposit.day, &new_rec.deposit.year) != 0 ||
+        !is_valid_date(new_rec.deposit.month, new_rec.deposit.day, new_rec.deposit.year))
     {
         printf("\nInvalid current date.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
-    ref_m = add.deposit.month;
-    ref_d = add.deposit.day;
-    ref_y = add.deposit.year;
     printf("\nEnter Account Number: ");
-    if (read_int(&check.acc_no) != 0 || check.acc_no <= 0)
+    if (read_int(&new_rec.acc_no) != 0 || new_rec.acc_no <= 0)
     {
         printf("\nInvalid account number. Must be a positive integer.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     rewind(ptr);
-    while(fscanf(ptr,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d\n",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+    if (read_record_header(ptr) != 0)
     {
-        if (check.acc_no==add.acc_no)
-            {printf("Account No. Already in Use!");
-                goto account_no;
-
-            }
+        (void)fclose(ptr); release_lock(lock_fd);
+        printf("\nError reading record file header.\n");
+        menu(); return;
     }
-    add.acc_no=check.acc_no;
+    while ((rc = read_record_line(ptr, &existing)) != 0)
+    {
+        if (rc < 0)
+        {
+            printf("\nWarning: skipped a corrupted record line.\n");
+            continue;
+        }
+        if (existing.acc_no == new_rec.acc_no)
+        {
+            printf("Account No. Already in Use!");
+            goto account_no;
+        }
+    }
+    new_rec.last_tx = new_rec.deposit;
+
     printf("\nEnter Name: ");
-    if (read_token(add.name, sizeof(add.name)) != 0)
+    if (read_text(new_rec.name, sizeof(new_rec.name)) != 0)
     {
         printf("\nInvalid name.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     printf("\nEnter Date of Birth (MM/DD/YYYY): ");
-    if (read_date(&add.dob.month, &add.dob.day, &add.dob.year) != 0 ||
-        !is_valid_date(add.dob.month, add.dob.day, add.dob.year))
+    if (read_date(&new_rec.dob.month, &new_rec.dob.day, &new_rec.dob.year) != 0 ||
+        !is_valid_date(new_rec.dob.month, new_rec.dob.day, new_rec.dob.year))
     {
         printf("\nInvalid date of birth.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     printf("\nEnter Age: ");
-    if (read_int(&add.age) != 0 ||
-        !is_valid_age(add.age, add.dob.month, add.dob.day, add.dob.year, ref_m, ref_d, ref_y))
+    if (read_int(&new_rec.age) != 0 ||
+        !is_valid_age(new_rec.age, new_rec.dob.month, new_rec.dob.day, new_rec.dob.year,
+                      new_rec.deposit.month, new_rec.deposit.day, new_rec.deposit.year))
     {
         printf("\nInvalid age for the provided date of birth.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     printf("\nEnter Address: ");
-    if (read_token(add.address, sizeof(add.address)) != 0)
+    if (read_text(new_rec.address, sizeof(new_rec.address)) != 0)
     {
         printf("\nInvalid address.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     printf("\nEnter Citizenship Number: ");
-    if (read_token(add.citizenship, sizeof(add.citizenship)) != 0 ||
-        !is_valid_citizenship(add.citizenship))
+    if (read_token(new_rec.citizenship, sizeof(new_rec.citizenship)) != 0 ||
+        !is_valid_citizenship(new_rec.citizenship))
     {
         printf("\nInvalid citizenship number.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     printf("\nEnter Phone Number: ");
-    if (read_token(add.phone, sizeof(add.phone)) != 0 || !is_valid_phone(add.phone))
+    if (read_token(new_rec.phone, sizeof(new_rec.phone)) != 0 || !is_valid_phone(new_rec.phone))
     {
         printf("\nInvalid phone number.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
     printf("\nEnter Amount to Deposit (UGX): ");
-    if (read_i64(&add.amt) != 0 || !is_valid_amount(add.amt))
+    if (read_i64(&new_rec.amt) != 0 || !is_valid_amount(new_rec.amt))
     {
         printf("\nInvalid deposit amount. Must be greater than zero.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
@@ -743,11 +1039,10 @@ void new_acc(void)
         printf("\nInvalid account type choice.\n");
         (void)fclose(ptr); release_lock(lock_fd); menu(); return;
     }
-    strncpy(add.acc_type, type_name, sizeof(add.acc_type) - 1);
-    add.acc_type[sizeof(add.acc_type) - 1] = '\0';
+    strncpy(new_rec.acc_type, type_name, sizeof(new_rec.acc_type) - 1);
+    new_rec.acc_type[sizeof(new_rec.acc_type) - 1] = '\0';
 
-    if (fprintf(ptr,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0 ||
-        fflush(ptr) != 0)
+    if (write_record_line(ptr, &new_rec) != 0 || fflush(ptr) != 0)
     {
         (void)fclose(ptr);
         release_lock(lock_fd);
@@ -766,7 +1061,9 @@ void new_acc(void)
         return;
     }
     release_lock(lock_fd);
-    audit_log_event("account_create", add.acc_no, add.acc_type);
+    audit_log_event("account_create", new_rec.acc_no, new_rec.acc_type);
+    auth_secure_zero(&new_rec, sizeof(new_rec));
+    auth_secure_zero(&existing, sizeof(existing));
     printf("\nAccount Created Successfully!");
     add_invalid:
     printf("\n\n\n\t\tEnter 1 to go to Main Menu and 0 to Exit: ");
@@ -787,8 +1084,9 @@ void new_acc(void)
 Updates are written to a unique temporary file and atomically renamed.*/
 void edit(void)
 {
-    int choice,test=0,write_ok=1,old_ok,commit_ok;
+    int choice, test = 0, write_ok = 1, old_ok, commit_ok, rc, target_acc = 0;
     char tmp_path[64];
+    AccountRecord rec;
     FILE *old = NULL;
     FILE *newrec = NULL;
     int lock_fd = acquire_lock();
@@ -806,10 +1104,19 @@ void edit(void)
         menu();
         return;
     }
-    newrec = open_temp_file("record.tmp", tmp_path, sizeof(tmp_path));
-    if (newrec == NULL)
+    if (read_record_header(old) != 0)
     {
         (void)fclose(old);
+        release_lock(lock_fd);
+        printf("\nRecord file header is invalid or unsupported.\n");
+        menu();
+        return;
+    }
+    newrec = open_temp_file("record.tmp", tmp_path, sizeof(tmp_path));
+    if (newrec == NULL || write_record_header(newrec) != 0)
+    {
+        (void)fclose(old);
+        abort_temp_file(newrec, tmp_path);
         release_lock(lock_fd);
         printf("\nUnable to create temporary file.\n");
         menu();
@@ -817,73 +1124,70 @@ void edit(void)
     }
 
     printf("\nEnter the Account No. of the Client whose Info you want to change: ");
-    if (read_int(&upd.acc_no) != 0)
+    if (read_int(&target_acc) != 0)
     {
         (void)fclose(old);
         abort_temp_file(newrec, tmp_path);
         release_lock(lock_fd);
         return;
     }
-    while(fscanf(old,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+    while ((rc = read_record_line(old, &rec)) != 0)
     {
-        if (add.acc_no==upd.acc_no)
-        {   test=1;
+        if (rc < 0)
+        {
+            printf("\nWarning: skipped a corrupted record line.\n");
+            continue;
+        }
+        if (rec.acc_no == target_acc)
+        {
+            test = 1;
             printf("\nWhich Information do you want to Change? \n1. Address\n2. Phone Number \n\nEnter Your Choice: ");
             if (read_int(&choice) != 0) { choice = -1; }
             clear_screen();
-            if(choice==1)
+            if (choice == 1)
+            {
+                char new_addr[sizeof(rec.address)];
+                printf("Enter New Address: ");
+                if (read_text(new_addr, sizeof(new_addr)) != 0)
                 {
-                    printf("Enter New Address: ");
-                    if (read_token(upd.address, sizeof(upd.address)) != 0)
-                    {
-                        printf("Invalid address. Record was not modified.\n");
-                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                            write_ok = 0;
-                    }
-                    else
-                    {
-                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                            write_ok = 0;
-                        audit_log_event("account_edit_address", add.acc_no, "ok");
-                        printf("Changes Saved!");
-                    }
+                    printf("Invalid address. Record was not modified.\n");
                 }
-            else if(choice==2)
+                else
                 {
-                    printf("Enter New Phone Number: ");
-                    if (read_token(upd.phone, sizeof(upd.phone)) != 0 || !is_valid_phone(upd.phone))
-                    {
-                        printf("Invalid phone number. Record was not modified.\n");
-                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                            write_ok = 0;
-                    }
-                    else
-                    {
-                        if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                            write_ok = 0;
-                        audit_log_event("account_edit_phone", add.acc_no, "ok");
-                        printf("Changes Saved!");
-                    }
+                    strncpy(rec.address, new_addr, sizeof(rec.address) - 1);
+                    rec.address[sizeof(rec.address) - 1] = '\0';
+                    audit_log_event("account_edit_address", rec.acc_no, "ok");
+                    printf("Changes Saved!");
                 }
+            }
+            else if (choice == 2)
+            {
+                char new_phone[sizeof(rec.phone)];
+                printf("Enter New Phone Number: ");
+                if (read_token(new_phone, sizeof(new_phone)) != 0 || !is_valid_phone(new_phone))
+                {
+                    printf("Invalid phone number. Record was not modified.\n");
+                }
+                else
+                {
+                    strncpy(rec.phone, new_phone, sizeof(rec.phone) - 1);
+                    rec.phone[sizeof(rec.phone) - 1] = '\0';
+                    audit_log_event("account_edit_phone", rec.acc_no, "ok");
+                    printf("Changes Saved!");
+                }
+            }
             else
-                {
-                    printf("Invalid choice. Record was not modified.\n");
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                        write_ok = 0;
-                }
-
+            {
+                printf("Invalid choice. Record was not modified.\n");
+            }
         }
-        else
-        {
-            if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                write_ok = 0;
-        }
+        if (write_record_line(newrec, &rec) != 0)
+            write_ok = 0;
     }
+    auth_secure_zero(&rec, sizeof(rec));
     old_ok = (fclose(old) == 0);
     if (write_ok)
-    {
         commit_ok = (commit_temp_file(newrec, tmp_path, RECORD_FILE) == 0);
-    }
     else
     {
         abort_temp_file(newrec, tmp_path);
@@ -896,42 +1200,46 @@ void edit(void)
         menu();
         return;
     }
-
-if(test!=1)
-        {   clear_screen();
-            printf("\nRecord not Found!\a\a\a");
-            edit_invalid:
-              printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
-              if (read_int(&main_exit) != 0) { main_exit = -1; }
-              clear_screen();
-                 if (main_exit==1)
-
-                    menu();
-                else if (main_exit==2)
-                    exit_app();
-                else if(main_exit==0)
-                    edit();
-                else
-                    {printf("\nInvalid!\a");
-                    goto edit_invalid;}
-        }
-    else
-        {printf("\n\n\nEnter 1 to go to Main Menu and 0 to Exit: ");
+    if (test != 1)
+    {
+        clear_screen();
+        printf("\nRecord not Found!\a\a\a");
+        edit_invalid:
+        printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
         if (read_int(&main_exit) != 0) { main_exit = -1; }
         clear_screen();
-        if (main_exit==1)
+        if (main_exit == 1)
+            menu();
+        else if (main_exit == 2)
+            exit_app();
+        else if (main_exit == 0)
+            edit();
+        else
+        {
+            printf("\nInvalid!\a");
+            goto edit_invalid;
+        }
+    }
+    else
+    {
+        printf("\n\n\nEnter 1 to go to Main Menu and 0 to Exit: ");
+        if (read_int(&main_exit) != 0) { main_exit = -1; }
+        clear_screen();
+        if (main_exit == 1)
             menu();
         else
             exit_app();
-        }
+    }
 }
 
 /*Make transactions 
 Deposit and Withdraw from Saving and Current Accounts.
 Can't withdraw from fixed accounts*/
 void transact(void)
-{   int choice,test=0,blocked=0,write_ok=1,old_ok,commit_ok;
+{
+    int choice, test = 0, blocked = 0, write_ok = 1, old_ok, commit_ok, rc, target_acc = 0;
     char tmp_path[64];
+    AccountRecord rec;
     FILE *old = NULL;
     FILE *newrec = NULL;
     int lock_fd = acquire_lock();
@@ -949,10 +1257,19 @@ void transact(void)
         menu();
         return;
     }
-    newrec = open_temp_file("record.tmp", tmp_path, sizeof(tmp_path));
-    if (newrec == NULL)
+    if (read_record_header(old) != 0)
     {
         (void)fclose(old);
+        release_lock(lock_fd);
+        printf("\nRecord file header is invalid or unsupported.\n");
+        menu();
+        return;
+    }
+    newrec = open_temp_file("record.tmp", tmp_path, sizeof(tmp_path));
+    if (newrec == NULL || write_record_header(newrec) != 0)
+    {
+        (void)fclose(old);
+        abort_temp_file(newrec, tmp_path);
         release_lock(lock_fd);
         printf("\nUnable to create temporary file.\n");
         menu();
@@ -960,310 +1277,279 @@ void transact(void)
     }
 
     printf("Enter the Account No. of the Client: ");
-    if (read_int(&transaction.acc_no) != 0)
+    if (read_int(&target_acc) != 0)
     {
         (void)fclose(old);
         abort_temp_file(newrec, tmp_path);
         release_lock(lock_fd);
         return;
     }
-    while (fscanf(old,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
-   {
-
-            if(add.acc_no==transaction.acc_no)
-            {   test=1;
-                if(str_casecmp(add.acc_type,"Fixed1")==0||str_casecmp(add.acc_type,"Fixed2")==0||str_casecmp(add.acc_type,"Fixed3")==0)
+    while ((rc = read_record_line(old, &rec)) != 0)
+    {
+        if (rc < 0)
+        {
+            printf("\nWarning: skipped a corrupted record line.\n");
+            continue;
+        }
+        if (rec.acc_no == target_acc)
+        {
+            int64_t tx_amt = 0;
+            int64_t updated_amt = 0;
+            test = 1;
+            if (str_casecmp(rec.acc_type, "Fixed1") == 0 ||
+                str_casecmp(rec.acc_type, "Fixed2") == 0 ||
+                str_casecmp(rec.acc_type, "Fixed3") == 0)
+            {
+                blocked = 1;
+                break;
+            }
+            printf("\n\nDo you want to\n1. Deposit\n2. Withdraw \n\nEnter Your Choice: ");
+            if (read_int(&choice) != 0) { choice = -1; }
+            if (choice == 1)
+            {
+                printf("Enter the Amount you want to Deposit (UGX): ");
+                if (read_i64(&tx_amt) != 0 || !is_valid_amount(tx_amt))
                 {
-                    blocked = 1;
-                    break;
+                    printf("\nInvalid deposit amount. Transaction cancelled.\n");
                 }
-                printf("\n\nDo you want to\n1. Deposit\n2. Withdraw \n\nEnter Your Choice: ");
-                if (read_int(&choice) != 0) { choice = -1; }
-                if (choice==1)
+                else if (safe_add_i64(rec.amt, tx_amt, &updated_amt) != 0 || updated_amt > MAX_AMOUNT_UGX)
                 {
-                    printf("Enter the Amount you want to Deposit (UGX): ");
-                    int64_t updated_amt = 0;
-                    if (read_i64(&transaction.amt) != 0 || !is_valid_amount(transaction.amt))
-                    {
-                        printf("\nInvalid deposit amount. Transaction cancelled.\n");
-                    }
-                    else if (safe_add_i64(add.amt, transaction.amt, &updated_amt) != 0 || updated_amt > MAX_AMOUNT_UGX)
-                    {
-                        printf("\nDeposit amount exceeds allowed balance. Transaction cancelled.\n");
-                    }
-                    else
-                    {
-                        add.amt = updated_amt;
-                        audit_log_event("deposit", add.acc_no, "ok");
-                        printf("\n\nDeposit successful.");
-                    }
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                        write_ok = 0;
-                }
-                else if (choice==2)
-                {
-                    printf("Enter the Amount you want to Withdraw (UGX): ");
-                    int64_t updated_amt = 0;
-                    if (read_i64(&transaction.amt) != 0 || !is_valid_amount(transaction.amt))
-                    {
-                        printf("\nInvalid withdrawal amount. Transaction cancelled.\n");
-                    }
-                    else if (transaction.amt > add.amt || safe_sub_i64(add.amt, transaction.amt, &updated_amt) != 0)
-                    {
-                        audit_log_event("withdraw_denied", add.acc_no, "insufficient_balance");
-                        printf("\nInsufficient balance. Withdrawal cancelled.\n");
-                    }
-                    else
-                    {
-                        add.amt = updated_amt;
-                        audit_log_event("withdraw", add.acc_no, "ok");
-                        printf("\n\nWithdrawal successful.");
-                    }
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                        write_ok = 0;
+                    printf("\nDeposit amount exceeds allowed balance. Transaction cancelled.\n");
                 }
                 else
                 {
-                    printf("\nInvalid choice. No transaction made.\n");
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                        write_ok = 0;
+                    rec.amt = updated_amt;
+                    rec.last_tx = today_utc_date();
+                    audit_log_event("deposit", rec.acc_no, "ok");
+                    printf("\n\nDeposit successful.");
                 }
-
+            }
+            else if (choice == 2)
+            {
+                printf("Enter the Amount you want to Withdraw (UGX): ");
+                if (read_i64(&tx_amt) != 0 || !is_valid_amount(tx_amt))
+                {
+                    printf("\nInvalid withdrawal amount. Transaction cancelled.\n");
+                }
+                else if (tx_amt > rec.amt || safe_sub_i64(rec.amt, tx_amt, &updated_amt) != 0)
+                {
+                    audit_log_event("withdraw_denied", rec.acc_no, "insufficient_balance");
+                    printf("\nInsufficient balance. Withdrawal cancelled.\n");
+                }
+                else
+                {
+                    rec.amt = updated_amt;
+                    rec.last_tx = today_utc_date();
+                    audit_log_event("withdraw", rec.acc_no, "ok");
+                    printf("\n\nWithdrawal successful.");
+                }
             }
             else
             {
-               if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                   write_ok = 0;
+                printf("\nInvalid choice. No transaction made.\n");
             }
-   }
-   if (blocked)
-   {
-       (void)fclose(old);
-       abort_temp_file(newrec, tmp_path);
-       release_lock(lock_fd);
-       audit_log_event("fixed_tx_blocked", transaction.acc_no, "blocked");
-       printf("\a\a\a\n\nYou Cannot Deposit or Withdraw Cash on Fixed Accounts!\n");
-       menu();
-       return;
-   }
-   old_ok = (fclose(old) == 0);
-   if (write_ok)
-   {
-       commit_ok = (commit_temp_file(newrec, tmp_path, RECORD_FILE) == 0);
-   }
-   else
-   {
-       abort_temp_file(newrec, tmp_path);
-       commit_ok = 0;
-   }
-   release_lock(lock_fd);
-   if (!old_ok || !commit_ok)
-   {
-       printf("\nError updating record file. Original data was preserved.\n");
-       menu();
-       return;
-   }
-   if(test!=1)
-   {
-       printf("\n\nRecord not found!!");
-       transact_invalid:
-      printf("\n\n\nEnter 0 to try again, 1 to return to Main Menu and 2 to Exit: ");
-      if (read_int(&main_exit) != 0) { main_exit = -1; }
-      clear_screen();
-      if (main_exit==0)
-        transact();
-    else if (main_exit==1)
+        }
+        if (write_record_line(newrec, &rec) != 0)
+            write_ok = 0;
+    }
+    auth_secure_zero(&rec, sizeof(rec));
+    if (blocked)
+    {
+        (void)fclose(old);
+        abort_temp_file(newrec, tmp_path);
+        release_lock(lock_fd);
+        audit_log_event("fixed_tx_blocked", target_acc, "blocked");
+        printf("\a\a\a\n\nYou Cannot Deposit or Withdraw Cash on Fixed Accounts!\n");
         menu();
-    else if (main_exit==2)
-        exit_app();
+        return;
+    }
+    old_ok = (fclose(old) == 0);
+    if (write_ok)
+        commit_ok = (commit_temp_file(newrec, tmp_path, RECORD_FILE) == 0);
     else
     {
-        printf("\nInvalid!");
-        goto transact_invalid;
+        abort_temp_file(newrec, tmp_path);
+        commit_ok = 0;
     }
-
-   }
-   else
-   {
-       printf("\nEnter 1 to go to the Main Menu and 0 to Exit: ");
+    release_lock(lock_fd);
+    if (!old_ok || !commit_ok)
+    {
+        printf("\nError updating record file. Original data was preserved.\n");
+        menu();
+        return;
+    }
+    if (test != 1)
+    {
+        printf("\n\nRecord not found!!");
+        transact_invalid:
+        printf("\n\n\nEnter 0 to try again, 1 to return to Main Menu and 2 to Exit: ");
         if (read_int(&main_exit) != 0) { main_exit = -1; }
         clear_screen();
-        if (main_exit==1)
+        if (main_exit == 0)
+            transact();
+        else if (main_exit == 1)
+            menu();
+        else if (main_exit == 2)
+            exit_app();
+        else
+        {
+            printf("\nInvalid!");
+            goto transact_invalid;
+        }
+    }
+    else
+    {
+        printf("\nEnter 1 to go to the Main Menu and 0 to Exit: ");
+        if (read_int(&main_exit) != 0) { main_exit = -1; }
+        clear_screen();
+        if (main_exit == 1)
             menu();
         else
             exit_app();
-   }
-
+    }
 }
 
 //Function to view the details of an individual client. You can check using an Account Number or Name
 void see(void)
 {
     FILE *ptr;
-    int test=0,rate;
-    int choice;
-    int months;
+    int test = 0, rate, choice, months, rc, target_acc = 0;
+    char target_name[60];
     int64_t intrst;
-    ptr=fopen(RECORD_FILE,"r");
+    AccountRecord rec;
+
+    ptr = fopen(RECORD_FILE, "r");
     if (ptr == NULL)
     {
         printf("\nNo records found yet.\n");
         menu();
         return;
     }
+    if (read_record_header(ptr) != 0)
+    {
+        (void)fclose(ptr);
+        printf("\nRecord file header is invalid or unsupported.\n");
+        menu();
+        return;
+    }
     printf("Do you want to check by\n1. Account No.\n2. Name\nEnter Your Choice: ");
     if (read_int(&choice) != 0) { choice = -1; }
-    if (choice==1)
-    {   printf("Enter the Account No.: ");
-        if (read_int(&check.acc_no) != 0) { fclose(ptr); return; }
+    if (choice == 1)
+    {
+        printf("Enter the Account No.: ");
+        if (read_int(&target_acc) != 0) { (void)fclose(ptr); return; }
+    }
+    else if (choice == 2)
+    {
+        printf("Enter Name: ");
+        if (read_text(target_name, sizeof(target_name)) != 0) { (void)fclose(ptr); return; }
+    }
 
-        while (fscanf(ptr,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+    if (choice == 1 || choice == 2)
+    {
+        clear_screen();
+        while ((rc = read_record_line(ptr, &rec)) != 0)
         {
-            if(add.acc_no==check.acc_no)
-            {   clear_screen();
-                test=1;
-
-                printf("\nAccount No.: %d\nName: %s\nDate of Birth: %d/%d/%d\nAge: %d\nAddress: %s\nCitizenship No: %s\nPhone Number: %s\nType Of Account: %s\nAmount deposited(UGX): %" PRId64 "\nDate Of Deposit: %d/%d/%d\n\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,
-                add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
-                if(str_casecmp(add.acc_type,"Fixed1")==0)
-                    {
-                        months=12;
-                        rate=9;
-                        intrst=interest_ugx(add.amt,rate,months);
-                        printf("\n\nYou will get (UGX) %" PRId64 " as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+1);
-                    }
-                else if(str_casecmp(add.acc_type,"Fixed2")==0)
-                    {
-                        months=24;
-                        rate=11;
-                        intrst=interest_ugx(add.amt,rate,months);
-                        printf("\n\nYou will get (UGX) %" PRId64 " as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+2);
-
-                    }
-                else if(str_casecmp(add.acc_type,"Fixed3")==0)
-                    {
-                        months=36;
-                        rate=13;
-                        intrst=interest_ugx(add.amt,rate,months);
-                        printf("\n\nYou will get UGX %" PRId64 " as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+3);
-
-                    }
-                 else if(str_casecmp(add.acc_type,"Saving")==0)
-                    {
-                        months=1;
-                        rate=8;
-                        intrst=interest_ugx(add.amt,rate,months);
-                        printf("\n\nYou will get UGX %" PRId64 " as Interest on %d of every month",intrst,add.deposit.day);
-
-                     }
-                 else if(str_casecmp(add.acc_type,"Current")==0)
-                     {
-
-                        printf("\n\nYou will get no Interest\a\a");
-
-                     }
-
+            if (rc < 0)
+            {
+                printf("\nWarning: skipped a corrupted record line.\n");
+                continue;
+            }
+            if ((choice == 1 && rec.acc_no == target_acc) ||
+                (choice == 2 && str_casecmp(rec.name, target_name) == 0))
+            {
+                test = 1;
+                printf("\nAccount No.: %d\nName: %s\nDate of Birth: %d/%d/%d\nAge: %d\nAddress: %s\nCitizenship No: %s\nPhone Number: %s\nType Of Account: %s\nAmount deposited (UGX): %" PRId64 "\nDate Of Deposit: %d/%d/%d\nLast Transaction Date: %d/%d/%d\n",
+                       rec.acc_no, rec.name, rec.dob.month, rec.dob.day, rec.dob.year,
+                       rec.age, rec.address, rec.citizenship, rec.phone,
+                       rec.acc_type, rec.amt,
+                       rec.deposit.month, rec.deposit.day, rec.deposit.year,
+                       rec.last_tx.month, rec.last_tx.day, rec.last_tx.year);
+                if (str_casecmp(rec.acc_type, "Fixed1") == 0)
+                {
+                    months = 12; rate = 9;
+                    intrst = interest_ugx(rec.amt, rate, months);
+                    printf("\nYou will get (UGX) %" PRId64 " as Interest on %d/%d/%d\n",
+                           intrst, rec.deposit.month, rec.deposit.day, rec.deposit.year + 1);
+                }
+                else if (str_casecmp(rec.acc_type, "Fixed2") == 0)
+                {
+                    months = 24; rate = 11;
+                    intrst = interest_ugx(rec.amt, rate, months);
+                    printf("\nYou will get (UGX) %" PRId64 " as Interest on %d/%d/%d\n",
+                           intrst, rec.deposit.month, rec.deposit.day, rec.deposit.year + 2);
+                }
+                else if (str_casecmp(rec.acc_type, "Fixed3") == 0)
+                {
+                    months = 36; rate = 13;
+                    intrst = interest_ugx(rec.amt, rate, months);
+                    printf("\nYou will get UGX %" PRId64 " as Interest on %d/%d/%d\n",
+                           intrst, rec.deposit.month, rec.deposit.day, rec.deposit.year + 3);
+                }
+                else if (str_casecmp(rec.acc_type, "Saving") == 0)
+                {
+                    months = 1; rate = 8;
+                    intrst = interest_ugx(rec.amt, rate, months);
+                    printf("\nYou will get UGX %" PRId64 " as Interest on %d of every month\n",
+                           intrst, rec.deposit.day);
+                }
+                else if (str_casecmp(rec.acc_type, "Current") == 0)
+                {
+                    printf("\nYou will get no Interest\n");
+                }
+                printf("----------------------------------------\n");
             }
         }
     }
-    else if (choice==2)
-    {   printf("Enter Name: ");
-        if (read_token(check.name, sizeof(check.name)) != 0) { fclose(ptr); return; }
-        while (fscanf(ptr,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
+    auth_secure_zero(&rec, sizeof(rec));
+    (void)fclose(ptr);
+
+    if (test != 1)
+    {
+        clear_screen();
+        printf("\nRecord not Found!!\a\a\a");
+        see_invalid:
+        printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
+        if (read_int(&main_exit) != 0) { main_exit = -1; }
+        clear_screen();
+        if (main_exit == 1)
+            menu();
+        else if (main_exit == 2)
+            exit_app();
+        else if (main_exit == 0)
+            see();
+        else
         {
-            if(str_casecmp(add.name,check.name)==0)
-            {   clear_screen();
-                test=1;
-                printf("\nAccount No.: %d\nName: %s\nDate of Birth: %d/%d/%d \nAge:%d \nAddress: %s \nCitizenship No: %s \nPhone Number: %s \nType Of Account: %s \nAmount deposited (UGX): %" PRId64 " \nDate Of Deposit: %d/%d/%d\n\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,
-                add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
-                if(str_casecmp(add.acc_type,"Fixed1")==0)
-                    {
-                        months=12;
-                        rate=9;
-                        intrst=interest_ugx(add.amt,rate,months);
-                        printf("\n\nYou will get (UGX) %" PRId64 " as interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+1);
-                    }
-                else if(str_casecmp(add.acc_type,"Fixed2")==0)
-                    {
-                        months=24;
-                        rate=11;
-                        intrst=interest_ugx(add.amt,rate,months);
-                        printf("\n\nYou will get (UGX) %" PRId64 " as interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+2);
-
-                    }
-                else if(str_casecmp(add.acc_type,"Fixed3")==0)
-                    {
-                        months=36;
-                        rate=13;
-                        intrst=interest_ugx(add.amt,rate,months);
-                        printf("\n\nYou will get (UGX) %" PRId64 " as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+3);
-
-                    }
-                 else if(str_casecmp(add.acc_type,"Saving")==0)
-                    {
-                        months=1;
-                        rate=8;
-                        intrst=interest_ugx(add.amt,rate,months);
-                        printf("\n\nYou will get (UGX) %" PRId64 " as Interest on %d of every month",intrst,add.deposit.day);
-
-                     }
-                 else if(str_casecmp(add.acc_type,"Current")==0)
-                    {
-
-                        printf("\n\nYou will get no Interest\a\a");
-
-                     }
-
-            }
+            clear_screen();
+            printf("\nInvalid!\a");
+            goto see_invalid;
         }
     }
-
-
-    fclose(ptr);
-     if(test!=1)
-        {   clear_screen();
-            printf("\nRecord not Found!!\a\a\a");
-            see_invalid:
-              printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
-              if (read_int(&main_exit) != 0) { main_exit = -1; }
-              clear_screen();
-                 if (main_exit==1)
-                    menu();
-                else if (main_exit==2)
-                    exit_app();
-                else if(main_exit==0)
-                    see();
-                else
-                    {
-                        clear_screen();
-                        printf("\nInvalid!\a");
-                        goto see_invalid;
-                    }
-        }
     else
-        {printf("\nEnter 1 to go to Main Menu and 0 to Exit: ");
-        if (read_int(&main_exit) != 0) { main_exit = -1; }}
-        if (main_exit==1)
+    {
+        printf("\nEnter 1 to go to Main Menu and 0 to Exit: ");
+        if (read_int(&main_exit) != 0) { main_exit = -1; }
+        if (main_exit == 1)
         {
             clear_screen();
             menu();
         }
-
         else
-           {
-
-             clear_screen();
+        {
+            clear_screen();
             exit_app();
-            }
-
+        }
+    }
 }
+
 //Function to Delete an Account from the program that is stored in files
 void erase(void)
 {
     FILE *old = NULL;
     FILE *newrec = NULL;
     char tmp_path[64];
-    int test=0, write_ok=1, old_ok, commit_ok;
+    AccountRecord rec;
+    int test = 0, write_ok = 1, old_ok, commit_ok, rc, target_acc = 0;
     int lock_fd = acquire_lock();
     if (lock_fd < 0)
     {
@@ -1279,133 +1565,160 @@ void erase(void)
         menu();
         return;
     }
-    newrec = open_temp_file("record.tmp", tmp_path, sizeof(tmp_path));
-    if (newrec == NULL)
+    if (read_record_header(old) != 0)
     {
         (void)fclose(old);
+        release_lock(lock_fd);
+        printf("\nRecord file header is invalid or unsupported.\n");
+        menu();
+        return;
+    }
+    newrec = open_temp_file("record.tmp", tmp_path, sizeof(tmp_path));
+    if (newrec == NULL || write_record_header(newrec) != 0)
+    {
+        (void)fclose(old);
+        abort_temp_file(newrec, tmp_path);
         release_lock(lock_fd);
         printf("\nUnable to create temporary file.\n");
         menu();
         return;
     }
     printf("Enter the Account No. of the Client you want to Delete: ");
-    if (read_int(&rem.acc_no) != 0)
+    if (read_int(&target_acc) != 0)
     {
         (void)fclose(old);
         abort_temp_file(newrec, tmp_path);
         release_lock(lock_fd);
         return;
     }
-    while (fscanf(old,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
-   {
-        if(add.acc_no!=rem.acc_no)
+    while ((rc = read_record_line(old, &rec)) != 0)
+    {
+        if (rc < 0)
         {
-            if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+            printf("\nWarning: skipped a corrupted record line.\n");
+            continue;
+        }
+        if (rec.acc_no != target_acc)
+        {
+            if (write_record_line(newrec, &rec) != 0)
                 write_ok = 0;
         }
         else
+        {
+            test++;
+            if (confirm_action("Confirm delete of this account (y/n): "))
             {
-                test++;
-                if (confirm_action("Confirm delete of this account (y/n): "))
-                {
-                    audit_log_event("account_delete", add.acc_no, "confirmed");
-                    printf("\nRecord Deleted Successfully!\n");
-                }
-                else
-                {
-                    audit_log_event("account_delete_cancel", add.acc_no, "cancelled");
-                    printf("\nDeletion cancelled. Record kept.\n");
-                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %s %s %" PRId64 " %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
-                        write_ok = 0;
-                }
+                audit_log_event("account_delete", rec.acc_no, "confirmed");
+                printf("\nRecord Deleted Successfully!\n");
             }
-   }
-   old_ok = (fclose(old) == 0);
-   if (write_ok)
-   {
-       commit_ok = (commit_temp_file(newrec, tmp_path, RECORD_FILE) == 0);
-   }
-   else
-   {
-       abort_temp_file(newrec, tmp_path);
-       commit_ok = 0;
-   }
-   release_lock(lock_fd);
-   if (!old_ok || !commit_ok)
-   {
-       printf("\nError updating record file. Original data was preserved.\n");
-       menu();
-       return;
-   }
-   if(test==0)
-        {
-            printf("\nRecord not Found!\a\a\a");
-            erase_invalid:
-              printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
-              if (read_int(&main_exit) != 0) { main_exit = -1; }
-
-                 if (main_exit==1)
-                    menu();
-                else if (main_exit==2)
-                    exit_app();
-                else if(main_exit==0)
-                    erase();
-                else
-                    {printf("\nInvalid!\a");
-                    goto erase_invalid;}
+            else
+            {
+                audit_log_event("account_delete_cancel", rec.acc_no, "cancelled");
+                printf("\nDeletion cancelled. Record kept.\n");
+                if (write_record_line(newrec, &rec) != 0)
+                    write_ok = 0;
+            }
         }
+    }
+    auth_secure_zero(&rec, sizeof(rec));
+    old_ok = (fclose(old) == 0);
+    if (write_ok)
+        commit_ok = (commit_temp_file(newrec, tmp_path, RECORD_FILE) == 0);
     else
+    {
+        abort_temp_file(newrec, tmp_path);
+        commit_ok = 0;
+    }
+    release_lock(lock_fd);
+    if (!old_ok || !commit_ok)
+    {
+        printf("\nError updating record file. Original data was preserved.\n");
+        menu();
+        return;
+    }
+    if (test == 0)
+    {
+        printf("\nRecord not Found!\a\a\a");
+        erase_invalid:
+        printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
+        if (read_int(&main_exit) != 0) { main_exit = -1; }
+        if (main_exit == 1)
+            menu();
+        else if (main_exit == 2)
+            exit_app();
+        else if (main_exit == 0)
+            erase();
+        else
         {
-            printf("\nEnter 1 to go to the Main Menu and 0 to Exit: ");
-            if (read_int(&main_exit) != 0) { main_exit = -1; }
-            clear_screen();
-        if (main_exit==1)
+            printf("\nInvalid!\a");
+            goto erase_invalid;
+        }
+    }
+    else
+    {
+        printf("\nEnter 1 to go to the Main Menu and 0 to Exit: ");
+        if (read_int(&main_exit) != 0) { main_exit = -1; }
+        clear_screen();
+        if (main_exit == 1)
             menu();
         else
             exit_app();
-        }
-
+    }
 }
 
 //Function to View the list of clients at the Sacco
 void view_list(void)
 {
     FILE *view;
-    int test=0;
-    view=fopen(RECORD_FILE,"r");
+    AccountRecord rec;
+    int test = 0, rc;
+    view = fopen(RECORD_FILE, "r");
     if (view == NULL)
     {
         printf("\nNo Records!\n");
         goto view_list_invalid;
     }
+    if (read_record_header(view) != 0)
+    {
+        (void)fclose(view);
+        printf("\nRecord file header is invalid or unsupported.\n");
+        goto view_list_invalid;
+    }
     clear_screen();
     printf("\nAccount No. \t\tName \t\tAddress \t\tPhone \n");
-
-    while(fscanf(view,"%d %59s %d/%d/%d %d %59s %31s %23s %9s %" SCNd64 " %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
-       {
-           printf("\n%6d\t\t %10s\t\t%10s\t\t%s",add.acc_no,add.name,add.address,add.phone);
-           test++;
-       }
-
-    fclose(view);
-    if (test==0)
-        {   clear_screen();
-            printf("\nNo Records!\n");}
+    while ((rc = read_record_line(view, &rec)) != 0)
+    {
+        if (rc < 0)
+        {
+            printf("\nWarning: skipped a corrupted record line.\n");
+            continue;
+        }
+        printf("\n%6d\t\t %10s\t\t%10s\t\t%s", rec.acc_no, rec.name, rec.address, rec.phone);
+        test++;
+    }
+    auth_secure_zero(&rec, sizeof(rec));
+    (void)fclose(view);
+    if (test == 0)
+    {
+        clear_screen();
+        printf("\nNo Records!\n");
+    }
 
     view_list_invalid:
-     printf("\n\nEnter 1 to go to the Main Menu and 0 to Exit: ");
-        if (read_int(&main_exit) != 0) { main_exit = -1; }
-        clear_screen();
-        if (main_exit==1)
-            menu();
-        else if(main_exit==0)
-            exit_app();
-        else
-        {
-            printf("\nInvalid!\a");
-            goto view_list_invalid;
-        }
+    printf("\n\nEnter 1 to go to the Main Menu and 0 to Exit: ");
+    if (read_int(&main_exit) != 0) { main_exit = -1; }
+    clear_screen();
+    if (main_exit == 1)
+        menu();
+    else if (main_exit == 0)
+        exit_app();
+    else
+    {
+        printf("\nInvalid!\a");
+        goto view_list_invalid;
+    }
 }
+
 // Read a password without echoing characters on interactive terminals
 static int read_password(const char *prompt, char *buf, size_t size)
 {
