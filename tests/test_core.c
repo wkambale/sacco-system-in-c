@@ -26,7 +26,7 @@ static int check(int cond, const char *msg)
 {
     if (!cond)
     {
-        fprintf(stderr, "FAIL: %s\n", msg);
+        fprintf(stderr, "Fail: %s\n", msg);
         return 1;
     }
     return 0;
@@ -106,7 +106,7 @@ int main(void)
                       account_list_find(&list, 25)->balance == 25000, "account_list_find");
     failures += check(account_list_next_id(&list) == 1001u, "auto id starts at least at 1001");
 
-    /* Storage v2 round-trip, CSV export, ledger round-trip, and v1 compatibility */
+    /* Storage v2 round-trip, comma-separated export, ledger round-trip, and v1 compatibility */
 #if !defined(_WIN32)
     tmpdir = mkdtemp(dir_tmpl);
     if (tmpdir != NULL)
@@ -126,7 +126,7 @@ int main(void)
         failures += check(loaded.items[39].status == ACC_STATUS_CLOSED, "closed status round-trip");
         account_list_free(&loaded);
 
-        /* CSV export with formula-injection protection */
+        /* Comma-separated export with formula-injection protection */
         failures += check(storage_export_csv(tmpdir, &list, csv_path, sizeof(csv_path)) == 0, "export csv");
         fp = fopen(csv_path, "r");
         failures += check(fp != NULL, "open exported csv");

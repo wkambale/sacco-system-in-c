@@ -256,7 +256,7 @@ static void print_account_details(const Account *rec)
            account_status_name((AccountStatus)rec->status),
            (unsigned)rec->dob.year, (unsigned)rec->dob.month, (unsigned)rec->dob.day,
            (unsigned)rec->age, rec->address, rec->citizenship, rec->phone,
-           type_str != NULL ? type_str : "Unknown",
+           type_str != NULL ? type_str : "unknown",
            rec->balance,
            (unsigned)rec->deposit_date.year, (unsigned)rec->deposit_date.month, (unsigned)rec->deposit_date.day,
            (unsigned)rec->last_tx_date.year, (unsigned)rec->last_tx_date.month, (unsigned)rec->last_tx_date.day);
