@@ -4,9 +4,9 @@ DEBUG_CFLAGS ?= -std=c11 -g -O1 -Wall -Wextra -Wpedantic -Werror -Isrc -fsanitiz
 LDFLAGS ?=
 DEBUG_LDFLAGS ?= -fsanitize=address,undefined
 
-CORE_SRCS := src/account.c src/validation.c src/interest.c src/auth_crypto.c src/audit.c src/storage.c
+CORE_SRCS := src/account.c src/validation.c src/interest.c src/auth_crypto.c src/audit.c src/storage.c src/ledger.c
 APP_SRCS := $(CORE_SRCS) src/auth.c src/ui.c src/main.c
-HEADERS := src/account.h src/validation.h src/interest.h src/auth_crypto.h src/audit.h src/storage.h src/auth.h src/ui.h
+HEADERS := src/account.h src/validation.h src/interest.h src/auth_crypto.h src/audit.h src/storage.h src/ledger.h src/auth.h src/ui.h
 
 TARGET := build/sacco
 DEBUG_TARGET := build/sacco_debug

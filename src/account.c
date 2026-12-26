@@ -41,6 +41,18 @@ int account_is_fixed(AccountType type)
     return type == ACC_FIXED1 || type == ACC_FIXED2 || type == ACC_FIXED3;
 }
 
+const char *account_status_name(AccountStatus status)
+{
+    return status == ACC_STATUS_CLOSED ? "closed" : "active";
+}
+
+AccountStatus account_status_from_name(const char *name)
+{
+    if (name != NULL && str_casecmp(name, "closed") == 0)
+        return ACC_STATUS_CLOSED;
+    return ACC_STATUS_ACTIVE;
+}
+
 void account_list_init(AccountList *list)
 {
     list->items = NULL;
@@ -111,4 +123,15 @@ int account_list_remove_at(AccountList *list, size_t index)
     list->count--;
     auth_secure_zero(&list->items[list->count], sizeof(Account));
     return 0;
+}
+
+uint32_t account_list_next_id(const AccountList *list)
+{
+    uint32_t max_id = 1000u;
+    for (size_t i = 0; i < list->count; i++)
+    {
+        if (list->items[i].acc_no > max_id)
+            max_id = list->items[i].acc_no;
+    }
+    return max_id + 1u;
 }
