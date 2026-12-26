@@ -144,6 +144,15 @@ int parse_date_str(const char *s, Date *out)
     char *end = NULL;
     long parts[3];
     const char *p = s;
+    char sep = '\0';
+
+    if (strchr(s, '-') != NULL)
+        sep = '-';
+    else if (strchr(s, '/') != NULL)
+        sep = '/';
+    else
+        return -1;
+
     for (int i = 0; i < 3; i++)
     {
         errno = 0;
@@ -153,16 +162,25 @@ int parse_date_str(const char *s, Date *out)
         p = end;
         if (i < 2)
         {
-            if (*p != '/')
+            if (*p != sep)
                 return -1;
             p++;
         }
     }
     if (*p != '\0')
         return -1;
-    out->month = (uint8_t)parts[0];
-    out->day = (uint8_t)parts[1];
-    out->year = (uint16_t)parts[2];
+    if (sep == '-')
+    {
+        out->year = (uint16_t)parts[0];
+        out->month = (uint8_t)parts[1];
+        out->day = (uint8_t)parts[2];
+    }
+    else
+    {
+        out->month = (uint8_t)parts[0];
+        out->day = (uint8_t)parts[1];
+        out->year = (uint16_t)parts[2];
+    }
     return is_valid_date(*out) ? 0 : -1;
 }
 
