@@ -1,10 +1,16 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <windows.h>
 #include <string.h>
-
-int i, j;
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 //Used to exit the banking system
 int main_exit;
 //Structures that hold all the variables needed in the program
@@ -38,23 +44,65 @@ float interest(float t,float amount,int rate)
     return (SI);
 
 }
-//Calculates the time needed to switch between different processes within the system
-void fordelay(int j)
-{   int i, k;
-    for(i=0; i<j; i++)
-         k=i;
+// Forward declarations
+static void clear_screen(void);
+static int str_casecmp(const char *a, const char *b);
+static void exit_app(void);
+void menu(void);
+void new_acc(void);
+void edit(void);
+void transact(void);
+void see(void);
+void erase(void);
+void view_list(void);
+
+// Clear screen using Ansi escape sequence when stdout is an interactive terminal
+static void clear_screen(void)
+{
+#if defined(_WIN32)
+    int is_tty = _isatty(_fileno(stdout));
+#else
+    int is_tty = isatty(fileno(stdout));
+#endif
+    if (is_tty)
+    {
+        fputs("\033[H\033[J", stdout);
+        fflush(stdout);
+    }
+}
+
+// Portable case-insensitive string comparison
+static int str_casecmp(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0')
+    {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb)
+            return ca - cb;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+// Exit application cleanly
+static void exit_app(void)
+{
+    printf("\n\n\t\tThank you for using Karugutu Sacco.\n\n");
+    exit(0);
 }
 //the Menu function with all available options to run this program. Using the Switch Statement
 void menu(void)
 {   int choice;
-    system("cls");
+    clear_screen();
     printf("\n\n\t KARUGUTU SAVINGS AND CREDIT COOPERATIVE SOCIETY");
     printf("\n\n\n\t\t Account Management System");
     printf("\n\n\n\t\t\t Main Menu");
     printf("\n\n\t\t1. Open New Account\n\t\t2. Update Info of Existing Account\n\t\t3. Make Transactions\n\t\t4. Details of Existing Account\n\t\t5. Delete Existing Account\n\t\t6. View Client List\n\t\t7. Exit\n\n\n\n\n\t\t Enter Your Choice: ");
     scanf("%d", &choice);
 
-    system("cls");
+    clear_screen();
     switch(choice)
     {
         case 1:new_acc(); //Opening a New Account
@@ -69,7 +117,7 @@ void menu(void)
         break;
         case 6:view_list(); //View List of All Clients
         break;
-        case 7:close(); //Exit the program
+        case 7:exit_app(); //Exit the program
         break;
 
     }
@@ -77,14 +125,13 @@ void menu(void)
 }
 /*Opening New Accounts with information being stored using a File Pointer *ptr to record.dat
 The User is required to feed in all the information needed to Open an  Account*/
-void new_acc()
+void new_acc(void)
 {
-    int choice;
     FILE *ptr;
 
     ptr=fopen("record.dat","a+");
     account_no:
-    system("cls");
+    clear_screen();
     printf("\t\t\tCreate a New Sacco Account");
     printf("\n\n\nEnter Current Date (MM/DD/YYYY): ");
     scanf("%d/%d/%d",&add.deposit.month,&add.deposit.day,&add.deposit.year);
@@ -94,7 +141,6 @@ void new_acc()
     {
         if (check.acc_no==add.acc_no)
             {printf("Account No. Already in Use!");
-            fordelay(100000000);
                 goto account_no;
 
             }
@@ -125,11 +171,11 @@ void new_acc()
     add_invalid:
     printf("\n\n\n\t\tEnter 1 to go to Main Menu and 0 to Exit: ");
     scanf("%d",&main_exit);
-    system("cls");
+    clear_screen();
     if (main_exit==1)
         menu();
     else if(main_exit==0)
-            close();
+            exit_app();
     else
         {
             printf("\nInvalid!\a");
@@ -153,12 +199,12 @@ void edit(void)
         {   test=1;
             printf("\nWhich Information do you want to Change? \n1. Address\n2. Phone Number \n\nEnter Your Choice: ");
             scanf("%d",&choice);
-            system("cls");
+            clear_screen();
             if(choice==1)
                 {printf("Enter New Address: ");
                 scanf("%s",upd.address);
                 fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
-                system("cls");
+                clear_screen();
                 printf("Changes Saved!");
                 }
             else if(choice==2)
@@ -166,7 +212,7 @@ void edit(void)
                     printf("Enter New Phone Number: ");
                 scanf("%lf",&upd.phone);
                 fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
-                system("cls");
+                clear_screen();
                 printf("Changes Saved!");
                 }
 
@@ -180,17 +226,17 @@ void edit(void)
     rename("new.dat","record.dat");
 
 if(test!=1)
-        {   system("cls");
+        {   clear_screen();
             printf("\nRecord not Found!\a\a\a");
             edit_invalid:
               printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
               scanf("%d",&main_exit);
-              system("cls");
+              clear_screen();
                  if (main_exit==1)
 
                     menu();
                 else if (main_exit==2)
-                    close();
+                    exit_app();
                 else if(main_exit==0)
                     edit();
                 else
@@ -200,11 +246,11 @@ if(test!=1)
     else
         {printf("\n\n\nEnter 1 to go to Main Menu and 0 to Exit: ");
         scanf("%d",&main_exit);
-        system("cls");
+        clear_screen();
         if (main_exit==1)
             menu();
         else
-            close();
+            exit_app();
         }
 }
 /*Make transactions 
@@ -223,11 +269,10 @@ void transact(void)
 
             if(add.acc_no==transaction.acc_no)
             {   test=1;
-                if(strcmpi(add.acc_type,"Fixed1")==0||strcmpi(add.acc_type,"Fixed2")==0||strcmpi(add.acc_type,"Fixed3")==0)
+                if(str_casecmp(add.acc_type,"Fixed1")==0||str_casecmp(add.acc_type,"Fixed2")==0||str_casecmp(add.acc_type,"Fixed3")==0)
                 {
                     printf("\a\a\a\n\nYou Cannot Deposit or Withdraw Cash on Fixed Accounts!");
-                    fordelay(100000000);
-                    system("cls");
+                            clear_screen();
                     menu();
 
                 }
@@ -266,13 +311,13 @@ void transact(void)
        transact_invalid:
       printf("\n\n\nEnter 0 to try again, 1 to return to Main Menu and 2 to Exit: ");
       scanf("%d",&main_exit);
-      system("cls");
+      clear_screen();
       if (main_exit==0)
         transact();
     else if (main_exit==1)
         menu();
     else if (main_exit==2)
-        close();
+        exit_app();
     else
     {
         printf("\nInvalid!");
@@ -284,11 +329,11 @@ void transact(void)
    {
        printf("\nEnter 1 to go to the Main Menu and 0 to Exit: ");
         scanf("%d",&main_exit);
-        system("cls");
+        clear_screen();
         if (main_exit==1)
             menu();
         else
-            close();
+            exit_app();
    }
 
 }
@@ -310,19 +355,19 @@ void see(void)
         while (fscanf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)!=EOF)
         {
             if(add.acc_no==check.acc_no)
-            {   system("cls");
+            {   clear_screen();
                 test=1;
 
                 printf("\nAccount No.: %d\nName: %s\nDate of Birth: %d/%d/%d\nAge: %d\nAddress: %s\nCitizenship No: %s\nPhone Number: %.0lf\nType Of Account: %s\nAmount deposited(UGX): %.2f\nDate Of Deposit: %d/%d/%d\n\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,
                 add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
-                if(strcmpi(add.acc_type,"Fixed1")==0)
+                if(str_casecmp(add.acc_type,"Fixed1")==0)
                     {
                         time=1.0;
                         rate=9;
                         intrst=interest(time,add.amt,rate);
                         printf("\n\nYou will get (UGX) %.2f as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+1);
                     }
-                else if(strcmpi(add.acc_type,"Fixed2")==0)
+                else if(str_casecmp(add.acc_type,"Fixed2")==0)
                     {
                         time=2.0;
                         rate=11;
@@ -330,7 +375,7 @@ void see(void)
                         printf("\n\nYou will get (UGX) %.2f as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+2);
 
                     }
-                else if(strcmpi(add.acc_type,"Fixed3")==0)
+                else if(str_casecmp(add.acc_type,"Fixed3")==0)
                     {
                         time=3.0;
                         rate=13;
@@ -338,7 +383,7 @@ void see(void)
                         printf("\n\nYou will get UGX %.2f as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+3);
 
                     }
-                 else if(strcmpi(add.acc_type,"Saving")==0)
+                 else if(str_casecmp(add.acc_type,"Saving")==0)
                     {
                         time=(1.0/12.0);
                         rate=8;
@@ -346,7 +391,7 @@ void see(void)
                         printf("\n\nYou will get UGX %.2f as Interest on %d of every month",intrst,add.deposit.day);
 
                      }
-                 else if(strcmpi(add.acc_type,"Current")==0)
+                 else if(str_casecmp(add.acc_type,"Current")==0)
                      {
 
                         printf("\n\nYou will get no Interest\a\a");
@@ -358,22 +403,22 @@ void see(void)
     }
     else if (choice==2)
     {   printf("Enter Name: ");
-        scanf("%s",&check.name);
+        scanf("%s",check.name);
         while (fscanf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)!=EOF)
         {
-            if(strcmpi(add.name,check.name)==0)
-            {   system("cls");
+            if(str_casecmp(add.name,check.name)==0)
+            {   clear_screen();
                 test=1;
                 printf("\nAccount No.: %d\nName: %s\nDate of Birth: %d/%d/%d \nAge:%d \nAddress: %s \nCitizenship No: %s \nPhone Number: %.0lf \nType Of Account: %s \nAmount deposited (UGX): %.2f \nDate Of Deposit: %d/%d/%d\n\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,
                 add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
-                if(strcmpi(add.acc_type,"Fixed1")==0)
+                if(str_casecmp(add.acc_type,"Fixed1")==0)
                     {
                         time=1.0;
                         rate=9;
                         intrst=interest(time,add.amt,rate);
                         printf("\n\nYou will get (UGX) %.2f as interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+1);
                     }
-                else if(strcmpi(add.acc_type,"Fixed2")==0)
+                else if(str_casecmp(add.acc_type,"Fixed2")==0)
                     {
                         time=2.0;
                         rate=11;
@@ -381,7 +426,7 @@ void see(void)
                         printf("\n\nYou will get (UGX) %.2f as interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+2);
 
                     }
-                else if(strcmpi(add.acc_type,"Fixed3")==0)
+                else if(str_casecmp(add.acc_type,"Fixed3")==0)
                     {
                         time=3.0;
                         rate=13;
@@ -389,7 +434,7 @@ void see(void)
                         printf("\n\nYou will get (UGX) %.2f as Interest on %d/%d/%d",intrst,add.deposit.month,add.deposit.day,add.deposit.year+3);
 
                     }
-                 else if(strcmpi(add.acc_type,"Saving")==0)
+                 else if(str_casecmp(add.acc_type,"Saving")==0)
                     {
                         time=(1.0/12.0);
                         rate=8;
@@ -397,7 +442,7 @@ void see(void)
                         printf("\n\nYou will get (UGX) %.2f as Interest on %d of every month",intrst,add.deposit.day);
 
                      }
-                 else if(strcmpi(add.acc_type,"Current")==0)
+                 else if(str_casecmp(add.acc_type,"Current")==0)
                     {
 
                         printf("\n\nYou will get no Interest\a\a");
@@ -411,21 +456,21 @@ void see(void)
 
     fclose(ptr);
      if(test!=1)
-        {   system("cls");
+        {   clear_screen();
             printf("\nRecord not Found!!\a\a\a");
             see_invalid:
               printf("\nEnter 0 to Try Again, 1 to return to Main Menu and 2 to Exit: ");
               scanf("%d",&main_exit);
-              system("cls");
+              clear_screen();
                  if (main_exit==1)
                     menu();
                 else if (main_exit==2)
-                    close();
+                    exit_app();
                 else if(main_exit==0)
                     see();
                 else
                     {
-                        system("cls");
+                        clear_screen();
                         printf("\nInvalid!\a");
                         goto see_invalid;
                     }
@@ -435,15 +480,15 @@ void see(void)
         scanf("%d",&main_exit);}
         if (main_exit==1)
         {
-            system("cls");
+            clear_screen();
             menu();
         }
 
         else
            {
 
-             system("cls");
-            close();
+             clear_screen();
+            exit_app();
             }
 
 }
@@ -481,7 +526,7 @@ void erase(void)
                  if (main_exit==1)
                     menu();
                 else if (main_exit==2)
-                    close();
+                    exit_app();
                 else if(main_exit==0)
                     erase();
                 else
@@ -492,21 +537,21 @@ void erase(void)
         {
             printf("\nEnter 1 to go to the Main Menu and 0 to Exit: ");
             scanf("%d",&main_exit);
-            system("cls");
+            clear_screen();
         if (main_exit==1)
             menu();
         else
-            close();
+            exit_app();
         }
 
 }
 //Function to View the list of clients at the Sacco
-void view_list()
+void view_list(void)
 {
     FILE *view;
     view=fopen("record.dat","r");
     int test=0;
-    system("cls");
+    clear_screen();
     printf("\nAccount No. \t\tName \t\tAddress \t\tPhone \n");
 
     while(fscanf(view,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)!=EOF)
@@ -517,17 +562,17 @@ void view_list()
 
     fclose(view);
     if (test==0)
-        {   system("cls");
+        {   clear_screen();
             printf("\nNo Records!\n");}
 
     view_list_invalid:
      printf("\n\nEnter 1 to go to the Main Menu and 0 to Exit: ");
         scanf("%d",&main_exit);
-        system("cls");
+        clear_screen();
         if (main_exit==1)
             menu();
         else if(main_exit==0)
-            close();
+            exit_app();
         else
         {
             printf("\nInvalid!\a");
@@ -535,7 +580,7 @@ void view_list()
         }
 }
 //Main function that has the Welcome page to the program. Secured with aa Password that uses String Compare
-int main()
+int main(void)
 {
 
     char pass[8], password[8]="kasacco";
@@ -548,10 +593,9 @@ int main()
         {printf("\n\n\n\t\tPlease Wait");
         for(i=0;i<=5;i++)
         {
-            fordelay(100000000);
             printf(".");
         }
-                system("cls");
+                clear_screen();
             menu();
         }
     else
@@ -562,19 +606,18 @@ int main()
             if (main_exit==1)
                     {
 
-                        system("cls");
+                        clear_screen();
                         main();
                     }
 
             else if (main_exit==0)
                 {
-                    system("cls");
-                    close();
+                    clear_screen();
+                    exit_app();
                 }
             else
                 {   printf("\nInvalid Choice!");
-                    fordelay(100000000);
-                    system("cls");
+                            clear_screen();
                     goto login_try;
                 }
 
