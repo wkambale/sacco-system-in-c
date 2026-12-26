@@ -13,63 +13,121 @@ trap 'rm -rf "$WORKDIR"' EXIT
 
 cd "$WORKDIR"
 
-# Test 1: valid login and clean exit via menu option 7
-output="$(printf 'kasacco\n7\n' | "$ABS_BIN")"
+PASS1="strong-pass-123"
+PASS2="rotated-pass-456"
+
+# Test 1: first-run setup rejects short password and mismatch, then saves salted hash
+output="$(printf 'short\n%s\nwrong-confirm\n%s\n%s\n8\n' "$PASS1" "$PASS1" "$PASS1" | "$ABS_BIN")"
+if ! grep -q "minimum 8 characters" <<<"$output"; then
+    echo "Test 1 failed: missing minimum length prompt" >&2
+    exit 1
+fi
+if ! grep -q "Password saved securely." <<<"$output"; then
+    echo "Test 1 failed: setup did not save password" >&2
+    echo "$output" >&2
+    exit 1
+fi
+if [[ ! -f password.dat ]]; then
+    echo "Test 1 failed: password.dat not created" >&2
+    exit 1
+fi
+if grep -q "$PASS1" password.dat; then
+    echo "Test 1 failed: plaintext password found in password.dat" >&2
+    exit 1
+fi
+if ! grep -q '^v1:100000:[0-9a-f]\{32\}:[0-9a-f]\{64\}$' password.dat; then
+    echo "Test 1 failed: unexpected password.dat format" >&2
+    cat password.dat >&2
+    exit 1
+fi
+perms="$(stat -f '%Lp' password.dat 2>/dev/null || stat -c '%a' password.dat)"
+if [[ "$perms" != "600" ]]; then
+    echo "Test 1 failed: expected password.dat mode 600, got $perms" >&2
+    exit 1
+fi
+
+# Test 2: valid login and clean exit via menu option 8
+output="$(printf '%s\n8\n' "$PASS1" | "$ABS_BIN")"
 if ! grep -q "Main Menu" <<<"$output"; then
-    echo "Test 1 failed: expected main menu output" >&2
+    echo "Test 2 failed: expected main menu output" >&2
     echo "$output" >&2
     exit 1
 fi
 if ! grep -q "Thank you for using Karugutu Sacco." <<<"$output"; then
-    echo "Test 1 failed: expected clean exit message" >&2
+    echo "Test 2 failed: expected clean exit message" >&2
     echo "$output" >&2
     exit 1
 fi
 
-# Test 2: wrong password followed by exit option 0
-output="$(printf 'wrong\n0\n' | "$ABS_BIN")"
-if ! grep -q "Wrong Password" <<<"$output"; then
-    echo "Test 2 failed: expected wrong password message" >&2
-    echo "$output" >&2
+# Test 3: 3 wrong passwords trigger lockout and non-zero exit
+set +e
+output="$(printf 'bad1\nbad2\nbad3\n' | "$ABS_BIN")"
+status=$?
+set -e
+if [[ $status -eq 0 ]]; then
+    echo "Test 3 failed: expected non-zero exit on lockout" >&2
     exit 1
 fi
-if ! grep -q "Thank you for using Karugutu Sacco." <<<"$output"; then
-    echo "Test 2 failed: expected clean exit after wrong password" >&2
+if ! grep -q "Too many failed attempts." <<<"$output"; then
+    echo "Test 3 failed: expected lockout message" >&2
     echo "$output" >&2
     exit 1
 fi
 
-# Test 3: create a new account and view it in the client list
-output="$(printf 'kasacco\n1\n01/15/2025\n1001\nAlice\n05/20/1995\n29\nKampala\nCM95001\n0772123456\n50000\nSaving\n1\n6\n0\n' | "$ABS_BIN")"
+# Test 4: create a new account and view it in the client list
+output="$(printf '%s\n1\n01/15/2025\n1001\nAlice\n05/20/1995\n29\nKampala\nCM95001\n0772123456\n50000\nSaving\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
 if ! grep -q "Account Created Successfully" <<<"$output"; then
-    echo "Test 3 failed: account creation message missing" >&2
+    echo "Test 4 failed: account creation message missing" >&2
     echo "$output" >&2
     exit 1
 fi
 if ! grep -q "Alice" <<<"$output"; then
-    echo "Test 3 failed: created account missing from client list" >&2
+    echo "Test 4 failed: created account missing from client list" >&2
     echo "$output" >&2
     exit 1
 fi
 
-# Test 4: oversized password must not overflow buffer
+# Test 5: change password, confirm old fails and new succeeds
+output="$(printf '%s\n7\n%s\n%s\n%s\n8\n' "$PASS1" "$PASS1" "$PASS2" "$PASS2" | "$ABS_BIN")"
+if ! grep -q "Password saved securely." <<<"$output"; then
+    echo "Test 5 failed: password change did not save" >&2
+    echo "$output" >&2
+    exit 1
+fi
+set +e
+printf '%s\n%s\n%s\n' "$PASS1" "$PASS1" "$PASS1" | "$ABS_BIN" > /dev/null
+old_status=$?
+set -e
+if [[ $old_status -eq 0 ]]; then
+    echo "Test 5 failed: old password still accepted" >&2
+    exit 1
+fi
+output="$(printf '%s\n8\n' "$PASS2" | "$ABS_BIN")"
+if ! grep -q "Main Menu" <<<"$output"; then
+    echo "Test 5 failed: new password did not log in" >&2
+    exit 1
+fi
+
+# Test 6: oversized password must not overflow buffer
 long_pass="$(printf 'A%.0s' {1..200})"
-output="$(printf '%s\n0\n' "$long_pass" | "$ABS_BIN")"
-if ! grep -q "Wrong Password" <<<"$output"; then
-    echo "Test 4 failed: oversized password should be rejected cleanly" >&2
-    echo "$output" >&2
+set +e
+output="$(printf '%s\n%s\n%s\n' "$long_pass" "$long_pass" "$long_pass" | "$ABS_BIN")"
+status=$?
+set -e
+if [[ $status -eq 0 ]] || ! grep -q "Wrong password" <<<"$output"; then
+    echo "Test 6 failed: oversized password should be rejected cleanly" >&2
     exit 1
 fi
 
-# Test 5: oversized name in new account must abort cleanly without overflow
+# Test 7: oversized name in new account must abort cleanly without overflow
 long_name="$(printf 'B%.0s' {1..200})"
-printf 'kasacco\n1\n01/15/2025\n2002\n%s\n' "$long_name" | "$ABS_BIN" > /dev/null
+printf '%s\n1\n01/15/2025\n2002\n%s\n' "$PASS2" "$long_name" | "$ABS_BIN" > /dev/null
 
-# Test 6: malformed record line must not cause an infinite loop
+# Test 8: malformed record line must not cause an infinite loop
 printf 'corrupt garbage line\n' > record.dat
-output="$(printf 'kasacco\n6\n0\n' | "$ABS_BIN")"
+output="$(printf '%s\n6\n0\n' "$PASS2" | "$ABS_BIN")"
 if ! grep -q "No Records" <<<"$output"; then
-    echo "Test 6 failed: malformed record should be ignored safely" >&2
+    echo "Test 8 failed: malformed record should be ignored safely" >&2
     echo "$output" >&2
     exit 1
 fi

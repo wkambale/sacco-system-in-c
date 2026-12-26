@@ -2,19 +2,34 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "auth_crypto.h"
+
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #if defined(_WIN32)
 #include <io.h>
+#include <windows.h>
 #else
+#include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #endif
+
+#define PASSWORD_FILE "password.dat"
+#define MIN_PASSWORD_LEN 8
+#define MAX_PASSWORD_LEN 127
+#define MAX_LOGIN_ATTEMPTS 3
+#define MIN_AUTH_ITERATIONS 10000u
+#define MAX_AUTH_ITERATIONS 5000000u
 //Used to exit the banking system
 int main_exit;
 //Structures that hold all the variables needed in the program
@@ -59,6 +74,12 @@ void transact(void);
 void see(void);
 void erase(void);
 void view_list(void);
+static void change_password(void);
+static int setup_password(void);
+static int verify_password(const char *password);
+static int save_password_hash(const char *password);
+static int read_password(const char *prompt, char *buf, size_t size);
+static void delay_after_failure(void);
 
 // Clear screen using Ansi escape sequence when stdout is an interactive terminal
 static void clear_screen(void)
@@ -254,7 +275,7 @@ void menu(void)
     printf("\n\n\t KARUGUTU SAVINGS AND CREDIT COOPERATIVE SOCIETY");
     printf("\n\n\n\t\t Account Management System");
     printf("\n\n\n\t\t\t Main Menu");
-    printf("\n\n\t\t1. Open New Account\n\t\t2. Update Info of Existing Account\n\t\t3. Make Transactions\n\t\t4. Details of Existing Account\n\t\t5. Delete Existing Account\n\t\t6. View Client List\n\t\t7. Exit\n\n\n\n\n\t\t Enter Your Choice: ");
+    printf("\n\n\t\t1. Open New Account\n\t\t2. Update Info of Existing Account\n\t\t3. Make Transactions\n\t\t4. Details of Existing Account\n\t\t5. Delete Existing Account\n\t\t6. View Client List\n\t\t7. Change Password\n\t\t8. Exit\n\n\n\n\n\t\t Enter Your Choice: ");
     if (read_int(&choice) != 0) { choice = -1; }
 
     clear_screen();
@@ -272,7 +293,9 @@ void menu(void)
         break;
         case 6:view_list(); //View List of All Clients
         break;
-        case 7:exit_app(); //Exit the program
+        case 7:change_password(); //Change system password
+        break;
+        case 8:exit_app(); //Exit the program
         break;
 
     }
@@ -734,49 +757,309 @@ void view_list(void)
             goto view_list_invalid;
         }
 }
-//Main function that has the Welcome page to the program. Secured with aa Password that uses String Compare
+// Read a password without echoing characters on interactive terminals
+static int read_password(const char *prompt, char *buf, size_t size)
+{
+    int rc;
+#if defined(_WIN32)
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    int restore = 0;
+    printf("%s", prompt);
+    fflush(stdout);
+    if (_isatty(_fileno(stdin)) && GetConsoleMode(hin, &mode))
+    {
+        SetConsoleMode(hin, mode & ~(DWORD)ENABLE_ECHO_INPUT);
+        restore = 1;
+    }
+    rc = read_line(buf, size);
+    if (restore)
+    {
+        SetConsoleMode(hin, mode);
+        putchar('\n');
+        fflush(stdout);
+    }
+#else
+    struct termios oldt;
+    int restore = 0;
+    printf("%s", prompt);
+    fflush(stdout);
+    if (isatty(fileno(stdin)) && tcgetattr(fileno(stdin), &oldt) == 0)
+    {
+        struct termios newt = oldt;
+        newt.c_lflag &= (tcflag_t)~ECHO;
+        if (tcsetattr(fileno(stdin), TCSANOW, &newt) == 0)
+            restore = 1;
+    }
+    rc = read_line(buf, size);
+    if (restore)
+    {
+        tcsetattr(fileno(stdin), TCSANOW, &oldt);
+        putchar('\n');
+        fflush(stdout);
+    }
+#endif
+    return rc;
+}
+
+// Delay briefly after a failed interactive login attempt
+static void delay_after_failure(void)
+{
+#if defined(_WIN32)
+    if (_isatty(_fileno(stdin)))
+        Sleep(1000);
+#else
+    if (isatty(fileno(stdin)))
+    {
+        struct timespec ts;
+        ts.tv_sec = 1;
+        ts.tv_nsec = 0;
+        nanosleep(&ts, NULL);
+    }
+#endif
+}
+
+// Hash password with random salt and save to password file with owner-only permissions
+static int save_password_hash(const char *password)
+{
+    uint8_t salt[AUTH_SALT_LEN];
+    uint8_t hash[AUTH_SHA256_LEN];
+    char salt_hex[AUTH_SALT_LEN * 2 + 1];
+    char hash_hex[AUTH_SHA256_LEN * 2 + 1];
+    FILE *fp = NULL;
+    int fd;
+    int ok = -1;
+
+    if (auth_random_bytes(salt, sizeof(salt)) != 0)
+        return -1;
+    auth_pbkdf2_hmac_sha256((const uint8_t *)password, strlen(password),
+                            salt, sizeof(salt),
+                            AUTH_DEFAULT_ITERATIONS,
+                            hash, sizeof(hash));
+    auth_bytes_to_hex(salt, sizeof(salt), salt_hex);
+    auth_bytes_to_hex(hash, sizeof(hash), hash_hex);
+
+#if defined(_WIN32)
+    fp = fopen(PASSWORD_FILE, "w");
+    (void)fd;
+#else
+    fd = open(PASSWORD_FILE, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+    if (fd >= 0)
+    {
+        (void)fchmod(fd, S_IRUSR | S_IWUSR);
+        fp = fdopen(fd, "w");
+        if (fp == NULL)
+            close(fd);
+    }
+#endif
+    if (fp != NULL)
+    {
+        if (fprintf(fp, "v1:%u:%s:%s\n", AUTH_DEFAULT_ITERATIONS, salt_hex, hash_hex) > 0 &&
+            fflush(fp) == 0)
+        {
+            ok = 0;
+        }
+        if (fclose(fp) != 0)
+            ok = -1;
+    }
+
+    auth_secure_zero(salt, sizeof(salt));
+    auth_secure_zero(hash, sizeof(hash));
+    auth_secure_zero(salt_hex, sizeof(salt_hex));
+    auth_secure_zero(hash_hex, sizeof(hash_hex));
+    return ok;
+}
+
+// Verify password against stored salted hash using constant-time comparison
+// Returns 1 on match, 0 on mismatch, -1 on missing or corrupt password file
+static int verify_password(const char *password)
+{
+    char line[256];
+    char *p1;
+    char *p2;
+    char *p3;
+    char *end = NULL;
+    unsigned long iter_ul;
+    uint8_t salt[AUTH_SALT_LEN];
+    uint8_t stored[AUTH_SHA256_LEN];
+    uint8_t derived[AUTH_SHA256_LEN];
+    FILE *fp = fopen(PASSWORD_FILE, "r");
+    size_t len;
+    int result = -1;
+
+    if (fp == NULL)
+        return -1;
+    if (fgets(line, (int)sizeof(line), fp) == NULL)
+    {
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+
+    len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+        line[--len] = '\0';
+
+    if (strncmp(line, "v1:", 3) != 0)
+        goto cleanup;
+
+    p1 = line + 3;
+    p2 = strchr(p1, ':');
+    if (p2 == NULL)
+        goto cleanup;
+    *p2++ = '\0';
+    p3 = strchr(p2, ':');
+    if (p3 == NULL)
+        goto cleanup;
+    *p3++ = '\0';
+
+    errno = 0;
+    iter_ul = strtoul(p1, &end, 10);
+    if (errno != 0 || end == p1 || *end != '\0' ||
+        iter_ul < MIN_AUTH_ITERATIONS || iter_ul > MAX_AUTH_ITERATIONS)
+    {
+        goto cleanup;
+    }
+    if (auth_hex_to_bytes(p2, salt, sizeof(salt)) != 0 ||
+        auth_hex_to_bytes(p3, stored, sizeof(stored)) != 0)
+    {
+        goto cleanup;
+    }
+
+    auth_pbkdf2_hmac_sha256((const uint8_t *)password, strlen(password),
+                            salt, sizeof(salt),
+                            (uint32_t)iter_ul,
+                            derived, sizeof(derived));
+    result = auth_ct_mem_equal(derived, stored, sizeof(stored)) ? 1 : 0;
+
+cleanup:
+    auth_secure_zero(line, sizeof(line));
+    auth_secure_zero(salt, sizeof(salt));
+    auth_secure_zero(stored, sizeof(stored));
+    auth_secure_zero(derived, sizeof(derived));
+    return result;
+}
+
+// Prompt user to create and confirm a new password
+static int setup_password(void)
+{
+    char p1[MAX_PASSWORD_LEN + 1];
+    char p2[MAX_PASSWORD_LEN + 1];
+    int ok = -1;
+
+    for (int attempt = 0; attempt < MAX_LOGIN_ATTEMPTS; attempt++)
+    {
+        int rc1 = read_password("\nEnter new password (minimum 8 characters): ", p1, sizeof(p1));
+        if (rc1 == -1)
+            break;
+        if (rc1 != 0 || strlen(p1) < MIN_PASSWORD_LEN)
+        {
+            printf("\nPassword must be between %d and %d characters.\n",
+                   MIN_PASSWORD_LEN, MAX_PASSWORD_LEN);
+            auth_secure_zero(p1, sizeof(p1));
+            continue;
+        }
+        int rc2 = read_password("Confirm new password: ", p2, sizeof(p2));
+        if (rc2 == -1)
+            break;
+        if (rc2 != 0 || strcmp(p1, p2) != 0)
+        {
+            printf("\nPasswords do not match. Please try again.\n");
+            auth_secure_zero(p1, sizeof(p1));
+            auth_secure_zero(p2, sizeof(p2));
+            continue;
+        }
+        if (save_password_hash(p1) == 0)
+        {
+            printf("\nPassword saved securely.\n");
+            ok = 0;
+        }
+        else
+        {
+            printf("\nError saving password file.\n");
+        }
+        break;
+    }
+
+    auth_secure_zero(p1, sizeof(p1));
+    auth_secure_zero(p2, sizeof(p2));
+    return ok;
+}
+
+// Menu handler to change the system password
+static void change_password(void)
+{
+    char current[MAX_PASSWORD_LEN + 1];
+    int rc = read_password("\nEnter current password: ", current, sizeof(current));
+    if (rc != 0)
+    {
+        auth_secure_zero(current, sizeof(current));
+        printf("\nInvalid input.\n");
+    }
+    else
+    {
+        int ok = verify_password(current);
+        auth_secure_zero(current, sizeof(current));
+        if (ok != 1)
+        {
+            printf("\nCurrent password is incorrect.\n");
+        }
+        else if (setup_password() != 0)
+        {
+            printf("\nPassword was not changed.\n");
+        }
+    }
+    menu();
+}
+
+// Main entry point handling first-run password setup and rate-limited login
 int main(void)
 {
+    FILE *check_fp = fopen(PASSWORD_FILE, "r");
+    char pass[MAX_PASSWORD_LEN + 1];
 
-    char pass[64], password[8]="kasacco";
-    int i=0;
-    printf("\n\n\t\t Welcome to Karugutu SACCO\n\n");
-    printf("\n\n\t\t Enter Password to Login: ");
-    if (read_token(pass, sizeof(pass)) != 0) { pass[0] = '\0'; }
-
-    if (strcmp(pass,password)==0)
-        {printf("\n\n\n\t\tPlease Wait");
-        for(i=0;i<=5;i++)
+    printf("\n\n\t\t Welcome to Karugutu Sacco\n\n");
+    if (check_fp == NULL)
+    {
+        printf("\tFirst-time setup: create a system password.\n");
+        if (setup_password() != 0)
         {
-            printf(".");
+            fprintf(stderr, "Setup cancelled or failed.\n");
+            return 1;
         }
-                clear_screen();
-            menu();
-        }
-    else
-        {   printf("\n\n\t\tYou Entered a Wrong Password!\a\a\a\n");
-            login_try:
-            printf("\n\n\t\tEnter 1 to Try Again and 0 to Exit: ");
-            if (read_int(&main_exit) != 0) { main_exit = -1; }
-            if (main_exit==1)
-                    {
-
-                        clear_screen();
-                        main();
-                    }
-
-            else if (main_exit==0)
-                {
-                    clear_screen();
-                    exit_app();
-                }
-            else
-                {   if (feof(stdin)) exit_app();
-                    printf("\nInvalid Choice!");
-                            clear_screen();
-                    goto login_try;
-                }
-
-        }
+        clear_screen();
+        menu();
         return 0;
+    }
+    fclose(check_fp);
+
+    for (int attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++)
+    {
+        int rc = read_password("\n\t\t Enter password to login: ", pass, sizeof(pass));
+        if (rc == -1)
+        {
+            auth_secure_zero(pass, sizeof(pass));
+            return 1;
+        }
+        int ok = (rc == 0) ? verify_password(pass) : 0;
+        auth_secure_zero(pass, sizeof(pass));
+
+        if (ok == 1)
+        {
+            clear_screen();
+            menu();
+            return 0;
+        }
+        if (ok == -1)
+        {
+            fprintf(stderr, "\nPassword file is missing or unreadable.\n");
+            return 1;
+        }
+        printf("\n\t\tWrong password (%d of %d).\n", attempt, MAX_LOGIN_ATTEMPTS);
+        if (attempt < MAX_LOGIN_ATTEMPTS)
+            delay_after_failure();
+    }
+
+    printf("\n\t\tToo many failed attempts. Exiting.\n");
+    return 1;
 }
