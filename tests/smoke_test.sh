@@ -312,4 +312,20 @@ if grep -q "$PASS1" audit.log || grep -q "$PASS2" audit.log || grep -q "CM95001"
     exit 1
 fi
 
+# Test 10: repeated invalid menu choices handled iteratively without hang or crash
+bad_stream="$PASS2"$'\n'
+for _ in {1..50}; do
+    bad_stream+=$'abc\n99\n-5\n'
+done
+bad_stream+=$'8\n'
+output="$(printf '%s' "$bad_stream" | "$ABS_BIN")"
+if ! grep -q "Invalid choice. Please enter a number from 1 to 8." <<<"$output"; then
+    echo "Test 10 failed: missing invalid menu choice feedback" >&2
+    exit 1
+fi
+if ! grep -q "Thank you for using Karugutu Sacco." <<<"$output"; then
+    echo "Test 10 failed: did not exit cleanly after invalid menu loop" >&2
+    exit 1
+fi
+
 echo "All smoke tests passed for $BIN"
