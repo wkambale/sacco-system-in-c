@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #if defined(_WIN32)
 #include <io.h>
 #include <windows.h>
@@ -27,6 +28,7 @@
 #define PASSWORD_FILE "password.dat"
 #define RECORD_FILE "record.dat"
 #define LOCK_FILE "sacco.lock"
+#define AUDIT_LOG_FILE "audit.log"
 #define MIN_PASSWORD_LEN 8
 #define MAX_PASSWORD_LEN 127
 #define MAX_LOGIN_ATTEMPTS 3
@@ -69,6 +71,7 @@ float interest(float t,float amount,int rate)
 static void clear_screen(void);
 static int str_casecmp(const char *a, const char *b);
 static void exit_app(void);
+static void wipe_record_buffers(void);
 void menu(void);
 void new_acc(void);
 void edit(void);
@@ -116,6 +119,7 @@ static int str_casecmp(const char *a, const char *b)
 // Exit application cleanly
 static void exit_app(void)
 {
+    wipe_record_buffers();
     printf("\n\n\t\tThank you for using Karugutu Sacco.\n\n");
     exit(0);
 }
@@ -440,6 +444,59 @@ static FILE *open_record_append(void)
 #endif
 }
 
+// Append a structured audit event without passwords or sensitive personal details
+static void audit_log_event(const char *action, int acc_no, const char *detail)
+{
+    time_t now = time(NULL);
+    struct tm utc_tm;
+    char ts[32];
+    FILE *fp = NULL;
+
+#if defined(_WIN32)
+    if (gmtime_s(&utc_tm, &now) != 0)
+        snprintf(ts, sizeof(ts), "unknown");
+    else if (strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &utc_tm) == 0)
+        snprintf(ts, sizeof(ts), "unknown");
+    fp = fopen(AUDIT_LOG_FILE, "a");
+#else
+    if (gmtime_r(&now, &utc_tm) == NULL)
+        snprintf(ts, sizeof(ts), "unknown");
+    else if (strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &utc_tm) == 0)
+        snprintf(ts, sizeof(ts), "unknown");
+    {
+        int fd = open(AUDIT_LOG_FILE, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR);
+        if (fd >= 0)
+        {
+            (void)fchmod(fd, S_IRUSR | S_IWUSR);
+            fp = fdopen(fd, "a");
+            if (fp == NULL)
+                close(fd);
+        }
+    }
+#endif
+    if (fp == NULL)
+        return;
+    if (acc_no >= 0)
+        (void)fprintf(fp, "%s action=%s account=%d detail=%s\n", ts, action, acc_no, detail);
+    else
+        (void)fprintf(fp, "%s action=%s account=- detail=%s\n", ts, action, detail);
+    (void)fflush(fp);
+#if !defined(_WIN32)
+    (void)fsync(fileno(fp));
+#endif
+    (void)fclose(fp);
+}
+
+// Wipe global sensitive record buffers
+static void wipe_record_buffers(void)
+{
+    auth_secure_zero(&add, sizeof(add));
+    auth_secure_zero(&upd, sizeof(upd));
+    auth_secure_zero(&check, sizeof(check));
+    auth_secure_zero(&rem, sizeof(rem));
+    auth_secure_zero(&transaction, sizeof(transaction));
+}
+
 typedef enum
 {
     ACC_INVALID = 0,
@@ -694,6 +751,7 @@ void new_acc(void)
         return;
     }
     release_lock(lock_fd);
+    audit_log_event("account_create", add.acc_no, add.acc_type);
     printf("\nAccount Created Successfully!");
     add_invalid:
     printf("\n\n\n\t\tEnter 1 to go to Main Menu and 0 to Exit: ");
@@ -771,6 +829,7 @@ void edit(void)
                     {
                         if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                             write_ok = 0;
+                        audit_log_event("account_edit_address", add.acc_no, "ok");
                         printf("Changes Saved!");
                     }
                 }
@@ -787,6 +846,7 @@ void edit(void)
                     {
                         if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                             write_ok = 0;
+                        audit_log_event("account_edit_phone", add.acc_no, "ok");
                         printf("Changes Saved!");
                     }
                 }
@@ -918,6 +978,7 @@ void transact(void)
                     else
                     {
                         add.amt += transaction.amt;
+                        audit_log_event("deposit", add.acc_no, "ok");
                         printf("\n\nDeposit successful.");
                     }
                     if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
@@ -932,11 +993,13 @@ void transact(void)
                     }
                     else if (transaction.amt > add.amt)
                     {
+                        audit_log_event("withdraw_denied", add.acc_no, "insufficient_balance");
                         printf("\nInsufficient balance. Withdrawal cancelled.\n");
                     }
                     else
                     {
                         add.amt -= transaction.amt;
+                        audit_log_event("withdraw", add.acc_no, "ok");
                         printf("\n\nWithdrawal successful.");
                     }
                     if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
@@ -961,6 +1024,7 @@ void transact(void)
        (void)fclose(old);
        abort_temp_file(newrec, tmp_path);
        release_lock(lock_fd);
+       audit_log_event("fixed_tx_blocked", transaction.acc_no, "blocked");
        printf("\a\a\a\n\nYou Cannot Deposit or Withdraw Cash on Fixed Accounts!\n");
        menu();
        return;
@@ -1227,10 +1291,12 @@ void erase(void)
                 test++;
                 if (confirm_action("Confirm delete of this account (y/n): "))
                 {
+                    audit_log_event("account_delete", add.acc_no, "confirmed");
                     printf("\nRecord Deleted Successfully!\n");
                 }
                 else
                 {
+                    audit_log_event("account_delete_cancel", add.acc_no, "cancelled");
                     printf("\nDeletion cancelled. Record kept.\n");
                     if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
                         write_ok = 0;
@@ -1563,11 +1629,17 @@ static void change_password(void)
         auth_secure_zero(current, sizeof(current));
         if (ok != 1)
         {
+            audit_log_event("password_change_fail", -1, "wrong_current");
             printf("\nCurrent password is incorrect.\n");
         }
         else if (setup_password() != 0)
         {
+            audit_log_event("password_change_fail", -1, "setup_aborted");
             printf("\nPassword was not changed.\n");
+        }
+        else
+        {
+            audit_log_event("password_change_ok", -1, "updated");
         }
     }
     menu();
@@ -1576,8 +1648,12 @@ static void change_password(void)
 // Main entry point handling first-run password setup and rate-limited login
 int main(void)
 {
-    FILE *check_fp = fopen(PASSWORD_FILE, "r");
+    FILE *check_fp;
     char pass[MAX_PASSWORD_LEN + 1];
+#if !defined(_WIN32)
+    (void)umask(S_IRWXG | S_IRWXO);
+#endif
+    check_fp = fopen(PASSWORD_FILE, "r");
 
     printf("\n\n\t\t Welcome to Karugutu Sacco\n\n");
     if (check_fp == NULL)
@@ -1588,8 +1664,10 @@ int main(void)
             fprintf(stderr, "Setup cancelled or failed.\n");
             return 1;
         }
+        audit_log_event("password_setup", -1, "ok");
         clear_screen();
         menu();
+        wipe_record_buffers();
         return 0;
     }
     fclose(check_fp);
@@ -1607,8 +1685,10 @@ int main(void)
 
         if (ok == 1)
         {
+            audit_log_event("login_ok", -1, "ok");
             clear_screen();
             menu();
+            wipe_record_buffers();
             return 0;
         }
         if (ok == -1)
@@ -1616,11 +1696,14 @@ int main(void)
             fprintf(stderr, "\nPassword file is missing or unreadable.\n");
             return 1;
         }
+        audit_log_event("login_fail", -1, "wrong_password");
         printf("\n\t\tWrong password (%d of %d).\n", attempt, MAX_LOGIN_ATTEMPTS);
         if (attempt < MAX_LOGIN_ATTEMPTS)
             delay_after_failure();
     }
 
+    audit_log_event("login_lockout", -1, "max_attempts");
+    wipe_record_buffers();
     printf("\n\t\tToo many failed attempts. Exiting.\n");
     return 1;
 }
