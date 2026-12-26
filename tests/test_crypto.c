@@ -1,4 +1,4 @@
-#include "../auth_crypto.h"
+#include "../src/auth_crypto.h"
 
 #include <stdio.h>
 #include <string.h>
