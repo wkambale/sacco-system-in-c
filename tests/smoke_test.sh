@@ -52,4 +52,26 @@ if ! grep -q "Alice" <<<"$output"; then
     exit 1
 fi
 
+# Test 4: oversized password must not overflow buffer
+long_pass="$(printf 'A%.0s' {1..200})"
+output="$(printf '%s\n0\n' "$long_pass" | "$ABS_BIN")"
+if ! grep -q "Wrong Password" <<<"$output"; then
+    echo "Test 4 failed: oversized password should be rejected cleanly" >&2
+    echo "$output" >&2
+    exit 1
+fi
+
+# Test 5: oversized name in new account must abort cleanly without overflow
+long_name="$(printf 'B%.0s' {1..200})"
+printf 'kasacco\n1\n01/15/2025\n2002\n%s\n' "$long_name" | "$ABS_BIN" > /dev/null
+
+# Test 6: malformed record line must not cause an infinite loop
+printf 'corrupt garbage line\n' > record.dat
+output="$(printf 'kasacco\n6\n0\n' | "$ABS_BIN")"
+if ! grep -q "No Records" <<<"$output"; then
+    echo "Test 6 failed: malformed record should be ignored safely" >&2
+    echo "$output" >&2
+    exit 1
+fi
+
 echo "All smoke tests passed for $BIN"
