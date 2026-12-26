@@ -1,0 +1,13 @@
+build/
+sacco
+sacco_debug
+*.o
+*.out
+*.dSYM/
+*.dat
+*.tsv
+*.csv
+*.log
+*.tmp
+*.bak
+.DS_Store
