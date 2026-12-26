@@ -78,6 +78,21 @@ if ! grep -q "Too many failed attempts." <<<"$output"; then
     exit 1
 fi
 
+# Test 3b: operations before record.dat exists must not crash
+for opt in 2 3 4 5; do
+    output="$(printf '%s\n%s\n8\n' "$PASS1" "$opt" | "$ABS_BIN")"
+    if ! grep -q "No records found yet." <<<"$output"; then
+        echo "Test 3b failed: missing friendly message for option $opt" >&2
+        echo "$output" >&2
+        exit 1
+    fi
+done
+output="$(printf '%s\n6\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "No Records" <<<"$output"; then
+    echo "Test 3b failed: missing friendly message for empty client list" >&2
+    exit 1
+fi
+
 # Test 4: create a new account and view it in the client list
 output="$(printf '%s\n1\n01/15/2025\n1001\nAlice\n05/20/1995\n29\nKampala\nCM95001\n0772123456\n50000\nSaving\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
 if ! grep -q "Account Created Successfully" <<<"$output"; then
@@ -88,6 +103,24 @@ fi
 if ! grep -q "Alice" <<<"$output"; then
     echo "Test 4 failed: created account missing from client list" >&2
     echo "$output" >&2
+    exit 1
+fi
+
+# Test 4b: fixed account transaction must abort cleanly without losing records or leaving temp files
+printf '%s\n1\n01/15/2025\n1002\nBob\n02/10/1990\n34\nMbarara\nCM90002\n0782123456\n100000\nFixed1\n1\n8\n' "$PASS1" | "$ABS_BIN" > /dev/null
+output="$(printf '%s\n3\n1002\n6\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Fixed Accounts" <<<"$output"; then
+    echo "Test 4b failed: fixed account block message missing" >&2
+    exit 1
+fi
+if ! grep -q "Alice" <<<"$output" || ! grep -q "Bob" <<<"$output"; then
+    echo "Test 4b failed: records lost after blocked fixed-account transaction" >&2
+    echo "$output" >&2
+    exit 1
+fi
+if compgen -G "*.tmp.*" > /dev/null || [[ -e new.dat ]]; then
+    echo "Test 4b failed: leftover temporary file found" >&2
+    ls -la >&2
     exit 1
 fi
 
