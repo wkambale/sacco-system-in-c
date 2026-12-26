@@ -1,4 +1,4 @@
-# Karugutu Sacco account management system
+# Karugutu Sacco Account Management System
 
 A command-line savings and credit cooperative society (Sacco) account management system written in portable C11 with zero external runtime dependencies.
 
