@@ -40,7 +40,11 @@ if ! grep -q '^v1:100000:[0-9a-f]\{32\}:[0-9a-f]\{64\}$' password.dat; then
     cat password.dat >&2
     exit 1
 fi
-perms="$(stat -f '%Lp' password.dat 2>/dev/null || stat -c '%a' password.dat)"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    perms="$(stat -f '%Lp' password.dat)"
+else
+    perms="$(stat -c '%a' password.dat)"
+fi
 if [[ "$perms" != "600" ]]; then
     echo "Test 1 failed: expected password.dat mode 600, got $perms" >&2
     exit 1
