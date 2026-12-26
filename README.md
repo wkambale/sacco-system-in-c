@@ -14,7 +14,7 @@ A command-line savings and credit cooperative society (Sacco) account management
 
 - A C11 compiler (such as Clang or Gcc)
 - `make`
-- Python 3 (for the automated typography check)
+- Python 3 (for automated repository checks)
 - A Posix shell (for the integration smoke tests)
 
 On Windows, the source includes platform guards for console echo handling, file locking, and atomic replacement, though continuous integration builds and tests on Linux.
@@ -33,8 +33,7 @@ Available `make` targets:
 
 - `make`: builds the release binary at `build/sacco`.
 - `make debug`: builds `build/sacco_debug` with address and undefined behavior sanitizers enabled.
-- `make typography`: checks source files, tests, docs, and workflows against repository typography rules.
-- `make test`: runs typography checks, crypto unit tests, core unit tests, and integration smoke tests on the release binary.
+- `make test`: runs repository checks, crypto unit tests, core unit tests, and integration smoke tests on the release binary.
 - `make test-debug`: runs the full unit and smoke test suite on the sanitized debug binary.
 - `make clean`: removes the `build/` directory.
 
@@ -103,7 +102,6 @@ Do not edit `record.dat` or `transactions.tsv` manually; lines failing crc-32 ve
 - `tests/test_crypto.c`: unit tests against official sha-256, hmac-sha-256, and pbkdf2-hmac-sha-256 vectors.
 - `tests/test_core.c`: unit tests for structs, validation, interest math, storage round-trips, export escaping, and ledger persistence.
 - `tests/smoke_test.sh`: end-to-end integration tests covering options, authentication, permissions, validation, transfers, closing, corruption handling, and audit logging.
-- `tests/check_typography.py`: automated typography enforcement script.
 
 ## Testing
 
@@ -120,12 +118,7 @@ Continuous integration runs both targets on pushes to `master` and on every pull
 
 1. Fork the repository and create a branch for a single focused issue.
 2. Make your changes with matching unit or smoke test coverage.
-3. Follow the repository typography rules (enforced by `make typography`):
-   - Write `and` instead of ampersands in prose.
-   - Avoid em and en dashes.
-   - Do not use emojis or non-ascii characters.
-   - Use sentence case rather than all-caps words or title case in prose, headings, prompts, and comments.
-4. Ensure `make test` and `make test-debug` pass before opening a pull request.
+3. Ensure `make test` and `make test-debug` pass before opening a pull request.
 
 ## License
 
