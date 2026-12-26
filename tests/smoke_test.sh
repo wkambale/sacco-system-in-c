@@ -93,16 +93,21 @@ if ! grep -q "No Records" <<<"$output"; then
     exit 1
 fi
 
-# Test 4: create a new account and view it in the client list
-output="$(printf '%s\n1\n01/15/2025\n1001\nAlice\n05/20/1995\n29\nKampala\nCM95001\n0772123456\n50000\n1\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
+# Test 4: create a new account with multi-word name and address and view it in the client list
+output="$(printf '%s\n1\n01/15/2025\n1001\nAlice Nakato\n05/20/1995\n29\nPlot 12 Kampala Road\nCM95001\n0772123456\n50000\n1\n1\n6\n0\n' "$PASS1" | "$ABS_BIN")"
 if ! grep -q "Account Created Successfully" <<<"$output"; then
     echo "Test 4 failed: account creation message missing" >&2
     echo "$output" >&2
     exit 1
 fi
-if ! grep -q "Alice" <<<"$output"; then
-    echo "Test 4 failed: created account missing from client list" >&2
+if ! grep -q "Alice Nakato" <<<"$output" || ! grep -q "Plot 12 Kampala Road" <<<"$output"; then
+    echo "Test 4 failed: multi-word name or address lost" >&2
     echo "$output" >&2
+    exit 1
+fi
+if [[ "$(head -n 1 record.dat)" != "sacco_db_v1" ]]; then
+    echo "Test 4 failed: missing sacco_db_v1 header" >&2
+    head -n 2 record.dat >&2
     exit 1
 fi
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -115,14 +120,20 @@ if [[ "$rec_perms" != "600" ]]; then
     exit 1
 fi
 
-# Test 4b: fixed account transaction must abort cleanly without losing records or leaving temp files
-printf '%s\n1\n01/15/2025\n1002\nBob\n02/10/1990\n34\nMbarara\nCM90002\n0782123456\n100000\n3\n1\n8\n' "$PASS1" | "$ABS_BIN" > /dev/null
+# Test 4b: deposit date must not be overwritten by duplicate scan, and fixed account blocks tx
+printf '%s\n1\n03/15/2025\n1002\nBob\n02/10/1990\n35\nMbarara\nCM90002\n0782123456\n100000\n3\n1\n8\n' "$PASS1" | "$ABS_BIN" > /dev/null
+output="$(printf '%s\n4\n1\n1002\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Date Of Deposit: 3/15/2025" <<<"$output"; then
+    echo "Test 4b failed: deposit date overwritten during duplicate check" >&2
+    echo "$output" >&2
+    exit 1
+fi
 output="$(printf '%s\n3\n1002\n6\n0\n' "$PASS1" | "$ABS_BIN")"
 if ! grep -q "Fixed Accounts" <<<"$output"; then
     echo "Test 4b failed: fixed account block message missing" >&2
     exit 1
 fi
-if ! grep -q "Alice" <<<"$output" || ! grep -q "Bob" <<<"$output"; then
+if ! grep -q "Alice Nakato" <<<"$output" || ! grep -q "Bob" <<<"$output"; then
     echo "Test 4b failed: records lost after blocked fixed-account transaction" >&2
     echo "$output" >&2
     exit 1
@@ -132,6 +143,16 @@ if compgen -G "*.tmp.*" > /dev/null || [[ -e new.dat ]]; then
     ls -la >&2
     exit 1
 fi
+
+# Test 4b2: searching by shared name shows all matching accounts
+printf '%s\n1\n04/01/2025\n1005\nAlice Nakato\n06/10/1992\n32\nEntebbe\nCM92005\n0701111222\n25000\n2\n1\n8\n' "$PASS1" | "$ABS_BIN" > /dev/null
+output="$(printf '%s\n4\n2\nAlice Nakato\n0\n' "$PASS1" | "$ABS_BIN")"
+if ! grep -q "Account No.: 1001" <<<"$output" || ! grep -q "Account No.: 1005" <<<"$output"; then
+    echo "Test 4b2 failed: name search did not show all matching accounts" >&2
+    echo "$output" >&2
+    exit 1
+fi
+printf '%s\n5\n1005\ny\n1\n8\n' "$PASS1" | "$ABS_BIN" > /dev/null
 
 # Test 4c: validation rejects bad dates, bad amounts, overdrafts, invalid edit/transact choices, and respects delete cancel
 output="$(printf '%s\n1\n02/29/2025\n8\n' "$PASS1" | "$ABS_BIN")"
@@ -250,11 +271,18 @@ fi
 long_name="$(printf 'B%.0s' {1..200})"
 printf '%s\n1\n01/15/2025\n2002\n%s\n' "$PASS2" "$long_name" | "$ABS_BIN" > /dev/null
 
-# Test 8: malformed record line must not cause an infinite loop
-printf 'corrupt garbage line\n' > record.dat
+# Test 8: tampered record line and invalid header are rejected safely
+printf 'sacco_db_v1\n9999\tTampered\t1/1/1990\t35\tNowhere\tCM000\t0700000000\tSaving\t1000\t1/1/2025\t1/1/2025\tdeadbeef\n' > record.dat
 output="$(printf '%s\n6\n0\n' "$PASS2" | "$ABS_BIN")"
-if ! grep -q "No Records" <<<"$output"; then
-    echo "Test 8 failed: malformed record should be ignored safely" >&2
+if ! grep -q "corrupted record line" <<<"$output" || ! grep -q "No Records" <<<"$output"; then
+    echo "Test 8 failed: tampered crc line should be rejected safely" >&2
+    echo "$output" >&2
+    exit 1
+fi
+printf 'corrupt garbage header\n' > record.dat
+output="$(printf '%s\n6\n0\n' "$PASS2" | "$ABS_BIN")"
+if ! grep -q "header is invalid" <<<"$output"; then
+    echo "Test 8 failed: invalid header should be rejected safely" >&2
     echo "$output" >&2
     exit 1
 fi
