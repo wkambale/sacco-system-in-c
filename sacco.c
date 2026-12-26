@@ -25,6 +25,8 @@
 #endif
 
 #define PASSWORD_FILE "password.dat"
+#define RECORD_FILE "record.dat"
+#define LOCK_FILE "sacco.lock"
 #define MIN_PASSWORD_LEN 8
 #define MAX_PASSWORD_LEN 127
 #define MAX_LOGIN_ATTEMPTS 3
@@ -268,6 +270,175 @@ static int read_date(int *month, int *day, int *year)
     *year = (int)parts[2];
     return 0;
 }
+
+// Acquire an exclusive advisory lock for file updates; returns lock fd or -1
+static int acquire_lock(void)
+{
+#if defined(_WIN32)
+    HANDLE h = CreateFileA(LOCK_FILE, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return -1;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov))
+    {
+        CloseHandle(h);
+        return -1;
+    }
+    return _open_osfhandle((intptr_t)h, _O_RDWR);
+#else
+    int fd = open(LOCK_FILE, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
+    struct flock fl;
+    if (fd < 0)
+        return -1;
+    (void)fchmod(fd, S_IRUSR | S_IWUSR);
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    while (fcntl(fd, F_SETLKW, &fl) < 0)
+    {
+        if (errno != EINTR)
+        {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+#endif
+}
+
+// Release an advisory lock obtained from acquire_lock
+static void release_lock(int fd)
+{
+    if (fd >= 0)
+    {
+#if defined(_WIN32)
+        _close(fd);
+#else
+        close(fd);
+#endif
+    }
+}
+
+// Open a unique temporary file in the current directory with owner-only permissions
+static FILE *open_temp_file(const char *prefix, char *tmp_path, size_t path_size)
+{
+    int n = snprintf(tmp_path, path_size, "%s.XXXXXX", prefix);
+    if (n < 0 || (size_t)n >= path_size)
+        return NULL;
+#if defined(_WIN32)
+    if (_mktemp_s(tmp_path, path_size) != 0)
+        return NULL;
+    int fd = _open(tmp_path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (fd < 0)
+        return NULL;
+    FILE *fp = _fdopen(fd, "wb");
+    if (fp == NULL)
+    {
+        _close(fd);
+        remove(tmp_path);
+    }
+    return fp;
+#else
+    int fd = mkstemp(tmp_path);
+    if (fd < 0)
+        return NULL;
+    (void)fchmod(fd, S_IRUSR | S_IWUSR);
+    FILE *fp = fdopen(fd, "w");
+    if (fp == NULL)
+    {
+        close(fd);
+        unlink(tmp_path);
+    }
+    return fp;
+#endif
+}
+
+// Close and delete a temporary file on abort
+static void abort_temp_file(FILE *fp, const char *tmp_path)
+{
+    if (fp != NULL)
+        (void)fclose(fp);
+    if (tmp_path != NULL && tmp_path[0] != '\0')
+    {
+#if defined(_WIN32)
+        remove(tmp_path);
+#else
+        (void)unlink(tmp_path);
+#endif
+    }
+}
+
+// Flush, sync, close, and atomically replace target_path with tmp_path
+static int commit_temp_file(FILE *fp, const char *tmp_path, const char *target_path)
+{
+    int fd;
+    if (fp == NULL)
+        return -1;
+    if (ferror(fp) || fflush(fp) != 0)
+    {
+        abort_temp_file(fp, tmp_path);
+        return -1;
+    }
+#if defined(_WIN32)
+    fd = _fileno(fp);
+    if (fd < 0 || _commit(fd) != 0)
+    {
+        abort_temp_file(fp, tmp_path);
+        return -1;
+    }
+    if (fclose(fp) != 0)
+    {
+        remove(tmp_path);
+        return -1;
+    }
+    if (!MoveFileExA(tmp_path, target_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        remove(tmp_path);
+        return -1;
+    }
+    return 0;
+#else
+    fd = fileno(fp);
+    if (fd < 0 || fsync(fd) != 0)
+    {
+        abort_temp_file(fp, tmp_path);
+        return -1;
+    }
+    if (fclose(fp) != 0)
+    {
+        (void)unlink(tmp_path);
+        return -1;
+    }
+    if (rename(tmp_path, target_path) != 0)
+    {
+        (void)unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+// Open record file for reading and appending, creating it with owner-only permissions if missing
+static FILE *open_record_append(void)
+{
+#if defined(_WIN32)
+    return fopen(RECORD_FILE, "a+");
+#else
+    int fd = open(RECORD_FILE, O_RDWR | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR);
+    if (fd < 0)
+        return NULL;
+    (void)fchmod(fd, S_IRUSR | S_IWUSR);
+    FILE *fp = fdopen(fd, "a+");
+    if (fp == NULL)
+        close(fd);
+    return fp;
+#endif
+}
 //the Menu function with all available options to run this program. Using the Switch Statement
 void menu(void)
 {   int choice;
@@ -306,15 +477,31 @@ The User is required to feed in all the information needed to Open an  Account*/
 void new_acc(void)
 {
     FILE *ptr;
+    int lock_fd;
 
-    ptr=fopen("record.dat","a+");
+    lock_fd = acquire_lock();
+    if (lock_fd < 0)
+    {
+        printf("\nUnable to acquire data file lock.\n");
+        menu();
+        return;
+    }
+    ptr = open_record_append();
+    if (ptr == NULL)
+    {
+        release_lock(lock_fd);
+        printf("\nUnable to open record file.\n");
+        menu();
+        return;
+    }
     account_no:
     clear_screen();
     printf("\t\t\tCreate a New Sacco Account");
     printf("\n\n\nEnter Current Date (MM/DD/YYYY): ");
-    if (read_date(&add.deposit.month, &add.deposit.day, &add.deposit.year) != 0) { fclose(ptr); return; }
+    if (read_date(&add.deposit.month, &add.deposit.day, &add.deposit.year) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
     printf("\nEnter Account Number: ");
-    if (read_int(&check.acc_no) != 0) { fclose(ptr); return; }
+    if (read_int(&check.acc_no) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
+    rewind(ptr);
     while(fscanf(ptr,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d\n",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
     {
         if (check.acc_no==add.acc_no)
@@ -324,27 +511,43 @@ void new_acc(void)
             }
     }
     add.acc_no=check.acc_no;
-        printf("\nEnter Name: ");
-    if (read_token(add.name, sizeof(add.name)) != 0) { fclose(ptr); return; }
+    printf("\nEnter Name: ");
+    if (read_token(add.name, sizeof(add.name)) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
     printf("\nEnter Date of Birth (MM/DD/YYYY): ");
-    if (read_date(&add.dob.month, &add.dob.day, &add.dob.year) != 0) { fclose(ptr); return; }
+    if (read_date(&add.dob.month, &add.dob.day, &add.dob.year) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
     printf("\nEnter Age: ");
-    if (read_int(&add.age) != 0) { fclose(ptr); return; }
+    if (read_int(&add.age) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
     printf("\nEnter Address: ");
-    if (read_token(add.address, sizeof(add.address)) != 0) { fclose(ptr); return; }
+    if (read_token(add.address, sizeof(add.address)) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
     printf("\nEnter Citizenship Number: ");
-    if (read_token(add.citizenship, sizeof(add.citizenship)) != 0) { fclose(ptr); return; }
+    if (read_token(add.citizenship, sizeof(add.citizenship)) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
     printf("\nEnter Phone Number: ");
-    if (read_double(&add.phone) != 0) { fclose(ptr); return; }
+    if (read_double(&add.phone) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
     printf("\nEnter Amount to Deposit (UGX): ");
-    if (read_float(&add.amt) != 0) { fclose(ptr); return; }
+    if (read_float(&add.amt) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
     printf("\nType of Account:\n\t Saving\n\t Current\n\t Fixed1 (for 1 Year)\n\t Fixed2 (for 2 Years)\n\t Fixed3 (for 3 Years)\n\n\tEnter Your Choice: ");
-    if (read_token(add.acc_type, sizeof(add.acc_type)) != 0) { fclose(ptr); return; }
+    if (read_token(add.acc_type, sizeof(add.acc_type)) != 0) { (void)fclose(ptr); release_lock(lock_fd); return; }
 
-        fprintf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
-
-
-    fclose(ptr);
+    if (fprintf(ptr,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0 ||
+        fflush(ptr) != 0)
+    {
+        (void)fclose(ptr);
+        release_lock(lock_fd);
+        printf("\nError writing account record.\n");
+        menu();
+        return;
+    }
+#if !defined(_WIN32)
+    (void)fsync(fileno(ptr));
+#endif
+    if (fclose(ptr) != 0)
+    {
+        release_lock(lock_fd);
+        printf("\nError closing account record file.\n");
+        menu();
+        return;
+    }
+    release_lock(lock_fd);
     printf("\nAccount Created Successfully!");
     add_invalid:
     printf("\n\n\n\t\tEnter 1 to go to Main Menu and 0 to Exit: ");
@@ -360,17 +563,48 @@ void new_acc(void)
             goto add_invalid;
         }
 }
+
 /*Modifying of Existing Accounts. Only the Address or Phone Number of an Existing Account can be Updated.
-The updated Information is stored in  a new file called new.dat*/
+Updates are written to a unique temporary file and atomically renamed.*/
 void edit(void)
 {
-    int choice,test=0;
-    FILE *old,*newrec;
-    old=fopen("record.dat","r");
-    newrec=fopen("new.dat","w");
+    int choice,test=0,write_ok=1,old_ok,commit_ok;
+    char tmp_path[64];
+    FILE *old = NULL;
+    FILE *newrec = NULL;
+    int lock_fd = acquire_lock();
+    if (lock_fd < 0)
+    {
+        printf("\nUnable to acquire data file lock.\n");
+        menu();
+        return;
+    }
+    old = fopen(RECORD_FILE, "r");
+    if (old == NULL)
+    {
+        release_lock(lock_fd);
+        printf("\nNo records found yet.\n");
+        menu();
+        return;
+    }
+    newrec = open_temp_file("record.tmp", tmp_path, sizeof(tmp_path));
+    if (newrec == NULL)
+    {
+        (void)fclose(old);
+        release_lock(lock_fd);
+        printf("\nUnable to create temporary file.\n");
+        menu();
+        return;
+    }
 
     printf("\nEnter the Account No. of the Client whose Info you want to change: ");
-    if (read_int(&upd.acc_no) != 0) { fclose(old); fclose(newrec); return; }
+    if (read_int(&upd.acc_no) != 0)
+    {
+        (void)fclose(old);
+        abort_temp_file(newrec, tmp_path);
+        release_lock(lock_fd);
+        return;
+    }
     while(fscanf(old,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
     {
         if (add.acc_no==upd.acc_no)
@@ -381,7 +615,8 @@ void edit(void)
             if(choice==1)
                 {printf("Enter New Address: ");
                 if (read_token(upd.address, sizeof(upd.address)) != 0) { upd.address[0] = '\0'; }
-                fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
+                if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,upd.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                    write_ok = 0;
                 clear_screen();
                 printf("Changes Saved!");
                 }
@@ -389,19 +624,36 @@ void edit(void)
                 {
                     printf("Enter New Phone Number: ");
                 if (read_double(&upd.phone) != 0) { upd.phone = 0; }
-                fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
+                if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,upd.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                    write_ok = 0;
                 clear_screen();
                 printf("Changes Saved!");
                 }
 
         }
         else
-            fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
+        {
+            if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                write_ok = 0;
+        }
     }
-    fclose(old);
-    fclose(newrec);
-    remove("record.dat");
-    rename("new.dat","record.dat");
+    old_ok = (fclose(old) == 0);
+    if (write_ok)
+    {
+        commit_ok = (commit_temp_file(newrec, tmp_path, RECORD_FILE) == 0);
+    }
+    else
+    {
+        abort_temp_file(newrec, tmp_path);
+        commit_ok = 0;
+    }
+    release_lock(lock_fd);
+    if (!old_ok || !commit_ok)
+    {
+        printf("\nError updating record file. Original data was preserved.\n");
+        menu();
+        return;
+    }
 
 if(test!=1)
         {   clear_screen();
@@ -431,17 +683,48 @@ if(test!=1)
             exit_app();
         }
 }
+
 /*Make transactions 
 Deposit and Withdraw from Saving and Current Accounts.
 Can't withdraw from fixed accounts*/
 void transact(void)
-{   int choice,test=0;
-    FILE *old,*newrec;
-    old=fopen("record.dat","r");
-    newrec=fopen("new.dat","w");
+{   int choice,test=0,blocked=0,write_ok=1,old_ok,commit_ok;
+    char tmp_path[64];
+    FILE *old = NULL;
+    FILE *newrec = NULL;
+    int lock_fd = acquire_lock();
+    if (lock_fd < 0)
+    {
+        printf("\nUnable to acquire data file lock.\n");
+        menu();
+        return;
+    }
+    old = fopen(RECORD_FILE, "r");
+    if (old == NULL)
+    {
+        release_lock(lock_fd);
+        printf("\nNo records found yet.\n");
+        menu();
+        return;
+    }
+    newrec = open_temp_file("record.tmp", tmp_path, sizeof(tmp_path));
+    if (newrec == NULL)
+    {
+        (void)fclose(old);
+        release_lock(lock_fd);
+        printf("\nUnable to create temporary file.\n");
+        menu();
+        return;
+    }
 
-        printf("Enter the Account No. of the Client: ");
-    if (read_int(&transaction.acc_no) != 0) { fclose(old); fclose(newrec); return; }
+    printf("Enter the Account No. of the Client: ");
+    if (read_int(&transaction.acc_no) != 0)
+    {
+        (void)fclose(old);
+        abort_temp_file(newrec, tmp_path);
+        release_lock(lock_fd);
+        return;
+    }
     while (fscanf(old,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
    {
 
@@ -449,10 +732,8 @@ void transact(void)
             {   test=1;
                 if(str_casecmp(add.acc_type,"Fixed1")==0||str_casecmp(add.acc_type,"Fixed2")==0||str_casecmp(add.acc_type,"Fixed3")==0)
                 {
-                    printf("\a\a\a\n\nYou Cannot Deposit or Withdraw Cash on Fixed Accounts!");
-                            clear_screen();
-                    menu();
-
+                    blocked = 1;
+                    break;
                 }
                 printf("\n\nDo you want to\n1. Deposit\n2. Withdraw \n\nEnter Your Choice: ");
                 if (read_int(&choice) != 0) { choice = -1; }
@@ -461,7 +742,8 @@ void transact(void)
                     printf("Enter the Amount you want to Deposit (UGX): ");
                     if (read_float(&transaction.amt) != 0) { transaction.amt = 0; }
                     add.amt+=transaction.amt;
-                    fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                        write_ok = 0;
                     printf("\n\nDeposited Successful");
                 }
                 else
@@ -469,20 +751,44 @@ void transact(void)
                     printf("Enter the Amount you want to Withdraw (UGX): ");
                     if (read_float(&transaction.amt) != 0) { transaction.amt = 0; }
                     add.amt-=transaction.amt;
-                    fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
+                    if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                        write_ok = 0;
                     printf("\n\nWithdraw Successful!");
                 }
 
             }
             else
             {
-               fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
+               if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                   write_ok = 0;
             }
    }
-   fclose(old);
-   fclose(newrec);
-   remove("record.dat");
-   rename("new.dat","record.dat");
+   if (blocked)
+   {
+       (void)fclose(old);
+       abort_temp_file(newrec, tmp_path);
+       release_lock(lock_fd);
+       printf("\a\a\a\n\nYou Cannot Deposit or Withdraw Cash on Fixed Accounts!\n");
+       menu();
+       return;
+   }
+   old_ok = (fclose(old) == 0);
+   if (write_ok)
+   {
+       commit_ok = (commit_temp_file(newrec, tmp_path, RECORD_FILE) == 0);
+   }
+   else
+   {
+       abort_temp_file(newrec, tmp_path);
+       commit_ok = 0;
+   }
+   release_lock(lock_fd);
+   if (!old_ok || !commit_ok)
+   {
+       printf("\nError updating record file. Original data was preserved.\n");
+       menu();
+       return;
+   }
    if(test!=1)
    {
        printf("\n\nRecord not found!!");
@@ -515,6 +821,7 @@ void transact(void)
    }
 
 }
+
 //Function to view the details of an individual client. You can check using an Account Number or Name
 void see(void)
 {
@@ -523,7 +830,13 @@ void see(void)
     int choice;
     float time;
     float intrst;
-    ptr=fopen("record.dat","r");
+    ptr=fopen(RECORD_FILE,"r");
+    if (ptr == NULL)
+    {
+        printf("\nNo records found yet.\n");
+        menu();
+        return;
+    }
     printf("Do you want to check by\n1. Account No.\n2. Name\nEnter Your Choice: ");
     if (read_int(&choice) != 0) { choice = -1; }
     if (choice==1)
@@ -673,27 +986,72 @@ void see(void)
 //Function to Delete an Account from the program that is stored in files
 void erase(void)
 {
-    FILE *old,*newrec;
-    int test=0;
-    old=fopen("record.dat","r");
-    newrec=fopen("new.dat","w");
+    FILE *old = NULL;
+    FILE *newrec = NULL;
+    char tmp_path[64];
+    int test=0, write_ok=1, old_ok, commit_ok;
+    int lock_fd = acquire_lock();
+    if (lock_fd < 0)
+    {
+        printf("\nUnable to acquire data file lock.\n");
+        menu();
+        return;
+    }
+    old = fopen(RECORD_FILE, "r");
+    if (old == NULL)
+    {
+        release_lock(lock_fd);
+        printf("\nNo records found yet.\n");
+        menu();
+        return;
+    }
+    newrec = open_temp_file("record.tmp", tmp_path, sizeof(tmp_path));
+    if (newrec == NULL)
+    {
+        (void)fclose(old);
+        release_lock(lock_fd);
+        printf("\nUnable to create temporary file.\n");
+        menu();
+        return;
+    }
     printf("Enter the Account No. of the Client you want to Delete: ");
-    if (read_int(&rem.acc_no) != 0) { fclose(old); fclose(newrec); return; }
+    if (read_int(&rem.acc_no) != 0)
+    {
+        (void)fclose(old);
+        abort_temp_file(newrec, tmp_path);
+        release_lock(lock_fd);
+        return;
+    }
     while (fscanf(old,"%d %59s %d/%d/%d %d %59s %14s %lf %9s %f %d/%d/%d",&add.acc_no,add.name,&add.dob.month,&add.dob.day,&add.dob.year,&add.age,add.address,add.citizenship,&add.phone,add.acc_type,&add.amt,&add.deposit.month,&add.deposit.day,&add.deposit.year)==14)
    {
         if(add.acc_no!=rem.acc_no)
-            fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year);
-
+        {
+            if (fprintf(newrec,"%d %s %d/%d/%d %d %s %s %lf %s %f %d/%d/%d\n",add.acc_no,add.name,add.dob.month,add.dob.day,add.dob.year,add.age,add.address,add.citizenship,add.phone,add.acc_type,add.amt,add.deposit.month,add.deposit.day,add.deposit.year) < 0)
+                write_ok = 0;
+        }
         else
             {
                 test++;
                 printf("\nRecord Deleted Successfully!\n");
             }
    }
-   fclose(old);
-   fclose(newrec);
-   remove("record.dat");
-   rename("new.dat","record.dat");
+   old_ok = (fclose(old) == 0);
+   if (write_ok)
+   {
+       commit_ok = (commit_temp_file(newrec, tmp_path, RECORD_FILE) == 0);
+   }
+   else
+   {
+       abort_temp_file(newrec, tmp_path);
+       commit_ok = 0;
+   }
+   release_lock(lock_fd);
+   if (!old_ok || !commit_ok)
+   {
+       printf("\nError updating record file. Original data was preserved.\n");
+       menu();
+       return;
+   }
    if(test==0)
         {
             printf("\nRecord not Found!\a\a\a");
@@ -723,12 +1081,18 @@ void erase(void)
         }
 
 }
+
 //Function to View the list of clients at the Sacco
 void view_list(void)
 {
     FILE *view;
-    view=fopen("record.dat","r");
     int test=0;
+    view=fopen(RECORD_FILE,"r");
+    if (view == NULL)
+    {
+        printf("\nNo Records!\n");
+        goto view_list_invalid;
+    }
     clear_screen();
     printf("\nAccount No. \t\tName \t\tAddress \t\tPhone \n");
 
@@ -826,8 +1190,9 @@ static int save_password_hash(const char *password)
     uint8_t hash[AUTH_SHA256_LEN];
     char salt_hex[AUTH_SALT_LEN * 2 + 1];
     char hash_hex[AUTH_SHA256_LEN * 2 + 1];
+    char tmp_path[64];
     FILE *fp = NULL;
-    int fd;
+    int lock_fd;
     int ok = -1;
 
     if (auth_random_bytes(salt, sizeof(salt)) != 0)
@@ -839,28 +1204,22 @@ static int save_password_hash(const char *password)
     auth_bytes_to_hex(salt, sizeof(salt), salt_hex);
     auth_bytes_to_hex(hash, sizeof(hash), hash_hex);
 
-#if defined(_WIN32)
-    fp = fopen(PASSWORD_FILE, "w");
-    (void)fd;
-#else
-    fd = open(PASSWORD_FILE, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
-    if (fd >= 0)
+    lock_fd = acquire_lock();
+    if (lock_fd >= 0)
     {
-        (void)fchmod(fd, S_IRUSR | S_IWUSR);
-        fp = fdopen(fd, "w");
-        if (fp == NULL)
-            close(fd);
-    }
-#endif
-    if (fp != NULL)
-    {
-        if (fprintf(fp, "v1:%u:%s:%s\n", AUTH_DEFAULT_ITERATIONS, salt_hex, hash_hex) > 0 &&
-            fflush(fp) == 0)
+        fp = open_temp_file("password.tmp", tmp_path, sizeof(tmp_path));
+        if (fp != NULL)
         {
-            ok = 0;
+            if (fprintf(fp, "v1:%u:%s:%s\n", AUTH_DEFAULT_ITERATIONS, salt_hex, hash_hex) < 0)
+            {
+                abort_temp_file(fp, tmp_path);
+            }
+            else if (commit_temp_file(fp, tmp_path, PASSWORD_FILE) == 0)
+            {
+                ok = 0;
+            }
         }
-        if (fclose(fp) != 0)
-            ok = -1;
+        release_lock(lock_fd);
     }
 
     auth_secure_zero(salt, sizeof(salt));
