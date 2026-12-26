@@ -203,20 +203,19 @@ static int prompt_post_action(void)
     int choice = -1;
     while (1)
     {
-        printf("\n\nEnter 1 to go to main menu and 0 to exit: ");
+        printf("\nEnter 0 to return to main menu (or 1 to exit): ");
         if (read_int(&choice) != 0)
         {
             if (feof(stdin))
                 return 0;
-            printf("\nInvalid choice. Enter 1 or 0.\n");
+            printf("\nInvalid choice. Enter 0 to return or 1 to exit.\n");
             continue;
         }
-        ui_clear_screen();
-        if (choice == 1)
-            return 1;
         if (choice == 0)
+            return 1;
+        if (choice == 1)
             return 0;
-        printf("\nInvalid choice. Enter 1 or 0.\n");
+        printf("\nInvalid choice. Enter 0 to return or 1 to exit.\n");
     }
 }
 
@@ -225,18 +224,17 @@ static int prompt_not_found_action(void)
     int choice = -1;
     while (1)
     {
-        printf("\nEnter 0 to try again, 1 to return to main menu and 2 to exit: ");
+        printf("\nEnter 1 to try again or 0 to return to main menu: ");
         if (read_int(&choice) != 0)
         {
             if (feof(stdin))
-                return 2;
-            printf("\nInvalid choice. Enter 0, 1, or 2.\n");
+                return 0;
+            printf("\nInvalid choice. Enter 1 or 0.\n");
             continue;
         }
-        ui_clear_screen();
-        if (choice == 0 || choice == 1 || choice == 2)
+        if (choice == 0 || choice == 1)
             return choice;
-        printf("\nInvalid choice. Enter 0, 1, or 2.\n");
+        printf("\nInvalid choice. Enter 1 or 0.\n");
     }
 }
 
@@ -253,22 +251,22 @@ static void print_account_details(const Account *rec)
     int rate = interest_rate_for_type(type);
     int months = interest_months_for_type(type);
 
-    printf("\nAccount no.: %u\nName: %s\nStatus: %s\nDate of birth: %u/%u/%u\nAge: %u\nAddress: %s\nCitizenship no: %s\nPhone number: %s\nType of account: %s\nBalance (Ugx): %" PRId64 "\nDate of deposit: %u/%u/%u\nLast transaction date: %u/%u/%u\n",
+    printf("\nAccount no.: %u\nName: %s\nStatus: %s\nDate of birth: %04u-%02u-%02u\nAge: %u\nAddress: %s\nCitizenship no: %s\nPhone number: %s\nType of account: %s\nBalance (Ugx): %" PRId64 "\nDate of deposit: %04u-%02u-%02u\nLast transaction date: %04u-%02u-%02u\n",
            rec->acc_no, rec->name,
            account_status_name((AccountStatus)rec->status),
-           (unsigned)rec->dob.month, (unsigned)rec->dob.day, (unsigned)rec->dob.year,
+           (unsigned)rec->dob.year, (unsigned)rec->dob.month, (unsigned)rec->dob.day,
            (unsigned)rec->age, rec->address, rec->citizenship, rec->phone,
            type_str != NULL ? type_str : "Unknown",
            rec->balance,
-           (unsigned)rec->deposit_date.month, (unsigned)rec->deposit_date.day, (unsigned)rec->deposit_date.year,
-           (unsigned)rec->last_tx_date.month, (unsigned)rec->last_tx_date.day, (unsigned)rec->last_tx_date.year);
+           (unsigned)rec->deposit_date.year, (unsigned)rec->deposit_date.month, (unsigned)rec->deposit_date.day,
+           (unsigned)rec->last_tx_date.year, (unsigned)rec->last_tx_date.month, (unsigned)rec->last_tx_date.day);
 
     if (rec->status == ACC_STATUS_ACTIVE && account_is_fixed(type))
     {
         Date maturity = maturity_date_for_account(rec);
         int64_t intrst = interest_ugx(rec->balance, rate, months);
-        printf("\nYou will get Ugx %" PRId64 " as interest on %u/%u/%u\n",
-               intrst, (unsigned)maturity.month, (unsigned)maturity.day, (unsigned)maturity.year);
+        printf("\nYou will get Ugx %" PRId64 " as interest on %04u-%02u-%02u\n",
+               intrst, (unsigned)maturity.year, (unsigned)maturity.month, (unsigned)maturity.day);
     }
     else if (rec->status == ACC_STATUS_ACTIVE && type == ACC_SAVING)
     {
@@ -311,12 +309,11 @@ static int handle_new_account(const char *data_dir)
 
     while (1)
     {
-        ui_clear_screen();
         printf("Create a new Sacco account\n");
-        printf("\nEnter current date (mm/dd/yyyy): ");
+        printf("\nEnter current date (yyyy-mm-dd, e.g. 2025-01-15): ");
         if (read_date(&new_rec.deposit_date) != 0)
         {
-            printf("\nInvalid current date.\n");
+            printf("\nInvalid current date. Use yyyy-mm-dd format.\n");
             account_list_free(&list);
             storage_release_lock(lock_fd);
             return 1;
@@ -353,10 +350,10 @@ static int handle_new_account(const char *data_dir)
         storage_release_lock(lock_fd);
         return 1;
     }
-    printf("\nEnter date of birth (mm/dd/yyyy): ");
+    printf("\nEnter date of birth (yyyy-mm-dd, e.g. 1995-05-20): ");
     if (read_date(&new_rec.dob) != 0)
     {
-        printf("\nInvalid date of birth.\n");
+        printf("\nInvalid date of birth. Use yyyy-mm-dd format.\n");
         account_list_free(&list);
         storage_release_lock(lock_fd);
         return 1;
@@ -462,8 +459,8 @@ static int handle_edit_account(const char *data_dir)
         }
         print_corrupt_warning(corrupt);
 
-        printf("\nEnter the account number to update: ");
-        if (read_u32(&target_acc) != 0)
+        printf("\nEnter the account number to update (0 to cancel): ");
+        if (read_u32(&target_acc) != 0 || target_acc == 0)
         {
             account_list_free(&list);
             storage_release_lock(lock_fd);
@@ -475,18 +472,22 @@ static int handle_edit_account(const char *data_dir)
             int next;
             account_list_free(&list);
             storage_release_lock(lock_fd);
-            ui_clear_screen();
             printf("\nRecord not found.\n");
             next = prompt_not_found_action();
-            if (next == 0)
+            if (next == 1)
                 continue;
-            return next == 1 ? 1 : 0;
+            return 1;
         }
 
-        printf("\nWhich information do you want to change?\n1. Address\n2. Phone number\n3. Member name\n4. Close account\n\nEnter choice: ");
+        printf("\nWhich information do you want to change?\n1. Address\n2. Phone number\n3. Member name\n4. Close account\n0. Cancel\n\nEnter choice: ");
         if (read_int(&choice) != 0)
             choice = -1;
-        ui_clear_screen();
+        if (choice == 0)
+        {
+            account_list_free(&list);
+            storage_release_lock(lock_fd);
+            return 1;
+        }
         if (choice == 1)
         {
             char new_addr[ACCOUNT_ADDRESS_MAX];
@@ -619,8 +620,8 @@ static int handle_transaction(const char *data_dir)
         }
         print_corrupt_warning(corrupt);
 
-        printf("Enter the account number: ");
-        if (read_u32(&target_acc) != 0)
+        printf("Enter the account number (0 to cancel): ");
+        if (read_u32(&target_acc) != 0 || target_acc == 0)
         {
             account_list_free(&list);
             storage_release_lock(lock_fd);
@@ -634,9 +635,9 @@ static int handle_transaction(const char *data_dir)
             storage_release_lock(lock_fd);
             printf("\nRecord not found.\n");
             next = prompt_not_found_action();
-            if (next == 0)
+            if (next == 1)
                 continue;
-            return next == 1 ? 1 : 0;
+            return 1;
         }
         if (rec->status == ACC_STATUS_CLOSED)
         {
@@ -821,9 +822,14 @@ static int handle_view_account(const char *data_dir)
         }
         print_corrupt_warning(corrupt);
 
-        printf("Check account by:\n1. Account number\n2. Name\nEnter choice: ");
+        printf("Check account by:\n1. Account number\n2. Name\n0. Cancel\nEnter choice: ");
         if (read_int(&choice) != 0)
             choice = -1;
+        if (choice == 0)
+        {
+            account_list_free(&list);
+            return 1;
+        }
         if (choice == 1)
         {
             printf("Enter account number: ");
@@ -845,7 +851,6 @@ static int handle_view_account(const char *data_dir)
 
         if (choice == 1 || choice == 2)
         {
-            ui_clear_screen();
             for (size_t i = 0; i < list.count; i++)
             {
                 const Account *rec = &list.items[i];
@@ -862,12 +867,11 @@ static int handle_view_account(const char *data_dir)
         if (!found)
         {
             int next;
-            ui_clear_screen();
             printf("\nRecord not found.\n");
             next = prompt_not_found_action();
-            if (next == 0)
+            if (next == 1)
                 continue;
-            return next == 1 ? 1 : 0;
+            return 1;
         }
         return prompt_post_action();
     }
@@ -903,8 +907,8 @@ static int handle_delete_account(const char *data_dir)
         }
         print_corrupt_warning(corrupt);
 
-        printf("Enter the account number to delete: ");
-        if (read_u32(&target_acc) != 0)
+        printf("Enter the account number to delete (0 to cancel): ");
+        if (read_u32(&target_acc) != 0 || target_acc == 0)
         {
             account_list_free(&list);
             storage_release_lock(lock_fd);
@@ -926,9 +930,9 @@ static int handle_delete_account(const char *data_dir)
             storage_release_lock(lock_fd);
             printf("\nRecord not found.\n");
             next = prompt_not_found_action();
-            if (next == 0)
+            if (next == 1)
                 continue;
-            return next == 1 ? 1 : 0;
+            return 1;
         }
 
         if (confirm_action("Confirm delete of this account (y/n): "))
@@ -959,30 +963,73 @@ static int handle_list_accounts(const char *data_dir)
 {
     AccountList list;
     size_t corrupt = 0;
+    const size_t page_size = 20;
+    size_t page = 0;
+    int64_t total_balance = 0;
+    int overflow = 0;
 
     if (storage_load_accounts(data_dir, &list, &corrupt) != 0)
     {
         printf("\nRecord file header is invalid or unsupported.\n");
         return prompt_post_action();
     }
-    ui_clear_screen();
     print_corrupt_warning(corrupt);
     if (list.count == 0)
     {
         printf("\nNo records found.\n");
+        account_list_free(&list);
+        return prompt_post_action();
     }
-    else
+
+    for (size_t i = 0; i < list.count; i++)
     {
-        printf("\nAccount no.   Name                  Address               Phone            Type    Balance (Ugx)\n");
-        for (size_t i = 0; i < list.count; i++)
+        if (safe_add_i64(total_balance, list.items[i].balance, &total_balance) != 0)
+            overflow = 1;
+    }
+
+    while (1)
+    {
+        size_t start = page * page_size;
+        size_t end = start + page_size;
+        if (end > list.count)
+            end = list.count;
+
+        printf("\n%-10s  %-20s  %-20s  %-15s  %-7s  %-6s  %14s\n",
+               "Account", "Name", "Address", "Phone", "Type", "Status", "Balance (Ugx)");
+        printf("--------------------------------------------------------------------------------------------------------\n");
+        for (size_t i = start; i < end; i++)
         {
             const Account *rec = &list.items[i];
             const char *type_str = account_type_name((AccountType)rec->type);
-            printf("%-12u  %-20.20s  %-20.20s  %-15.15s  %-7s %" PRId64 "\n",
+            printf("%-10u  %-20.20s  %-20.20s  %-15.15s  %-7s  %-6s  %14" PRId64 "\n",
                    rec->acc_no, rec->name, rec->address, rec->phone,
-                   type_str != NULL ? type_str : "unknown", rec->balance);
+                   type_str != NULL ? type_str : "unknown",
+                   account_status_name((AccountStatus)rec->status),
+                   rec->balance);
+        }
+        printf("--------------------------------------------------------------------------------------------------------\n");
+        if (overflow)
+            printf("Showing %zu to %zu of %zu accounts | Total balance (Ugx): overflow\n", start + 1, end, list.count);
+        else
+            printf("Showing %zu to %zu of %zu accounts | Total balance (Ugx): %" PRId64 "\n", start + 1, end, list.count, total_balance);
+
+        if (list.count <= page_size)
+            break;
+
+        {
+            char cmd[16];
+            printf("\nEnter n for next page, p for previous page, or 0 to return to main menu: ");
+            if (read_token(cmd, sizeof(cmd)) != 0 || strcmp(cmd, "0") == 0)
+                break;
+            if (str_casecmp(cmd, "n") == 0 && end < list.count)
+                page++;
+            else if (str_casecmp(cmd, "p") == 0 && page > 0)
+                page--;
+            else
+                printf("\nInvalid page option.\n");
         }
     }
+
     account_list_free(&list);
     return prompt_post_action();
 }
@@ -1121,7 +1168,6 @@ int ui_run_app(const char *data_dir)
     while (running)
     {
         int choice = -1;
-        ui_clear_screen();
         printf("\nKarugutu savings and credit cooperative society\n");
         printf("Account management system\n\n");
         printf("Main menu:\n");
@@ -1143,7 +1189,6 @@ int ui_run_app(const char *data_dir)
             continue;
         }
 
-        ui_clear_screen();
         switch (choice)
         {
             case 1: running = handle_new_account(data_dir); break;

@@ -52,6 +52,15 @@ int main(void)
                       "leap year logic");
     failures += check(is_valid_date((Date){2024, 2, 29}), "valid leap date");
     failures += check(!is_valid_date((Date){2025, 2, 29}), "invalid non-leap date");
+    {
+        Date iso = {0, 0, 0};
+        Date legacy = {0, 0, 0};
+        failures += check(parse_date_str("2025-03-15", &iso) == 0 &&
+                          iso.year == 2025 && iso.month == 3 && iso.day == 15, "parse yyyy-mm-dd");
+        failures += check(parse_date_str("03/15/2025", &legacy) == 0 &&
+                          legacy.year == 2025 && legacy.month == 3 && legacy.day == 15, "parse legacy mm/dd/yyyy");
+        failures += check(parse_date_str("2025-02-29", &iso) != 0, "reject invalid iso leap date");
+    }
     failures += check(is_valid_age(30, (Date){1995, 5, 1}, (Date){2025, 6, 1}), "valid age");
     failures += check(!is_valid_age(10, (Date){1995, 5, 1}, (Date){2025, 6, 1}), "invalid age mismatch");
     failures += check(is_valid_phone("0772123456"), "local phone with leading zero");
